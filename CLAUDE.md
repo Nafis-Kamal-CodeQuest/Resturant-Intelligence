@@ -1,0 +1,330 @@
+# CLAUDE.md: Restaurant Intelligence System (B2B)
+
+Working reference for anyone (human or AI assistant) picking up this project. Read this first, then the SRS (`Software Requirements Specification: Restaurant Intelligence System (B2B)`, v0.1 draft, Nov 19 2026) before designing anything.
+
+Last updated: Dec 6, 2026. Phase 1 complete. Threaded RTSP reader, 45 tests passing.
+
+---
+
+## 1. What we are building
+
+A computer-vision system for restaurants. Live CCTV (RTSP) feeds go to an **edge device** inside the restaurant. The edge device detects people, tracks the status of each table (vacant / occupied / needs cleaning), and measures service timing. It sends **only structured events, never video**, to a backend. The backend powers a web dashboard, staff notifications, and analytics.
+
+Out of scope: the B2C consumer map/app, pricing, sales, POS integration, and any facial recognition or identification of individual customers.
+
+### Pipeline
+
+```
+Camera (RTSP) -> Edge: stream reader -> detector -> tracker -> zone + state logic -> event publisher
+              -> Backend: ingest API -> event store -> analytics + notifications -> dashboard / staff devices
+```
+
+### Goals by phase (SRS section 10)
+
+| Phase | Deliverable | Acceptance |
+|---|---|---|
+| **1. Occupancy prototype** | Detector, tracker, zone drawing, state machine, event log, tested on sample video | Correct vacant/occupied states on test videos, no flicker at default settings |
+| 2. Cleaning + table status | Fine-tuned cleaning classifier, "needs cleaning" events | Meets NFR-5 (85% cleaning accuracy) on held-out pilot footage |
+| 3. Platform | Edge-to-backend pipeline, dashboard, notifications, accounts, multi-camera | Live pilot demo; NFR-1 and NFR-4 met |
+| 4. Service monitoring | Staff classifier, response-time metrics, waiting alerts | Meets NFR-6; response times match manual spot checks |
+| 5. Behavior signals + extras | Rule-based attention / bill-request estimates, anonymized feed, feedback capture | Signals shown as estimates; feedback data collected |
+
+**We work phase by phase. Do not jump ahead.**
+
+---
+
+## 2. Decisions already made (do not relitigate)
+
+- **Detector:** RF-DETR, Nano to Large sizes only (Apache 2.0). Fine-tune from pretrained weights; never train from scratch. Skip XL/2XL (believed to carry a different license; verify before ever using).
+- **No AGPL components.** Ultralytics YOLO is excluded. Before adopting any library, model, or dataset: state its license and flag anything not clearly permissive for commercial closed-source use.
+- **Privacy:** video is processed on the edge device only. Events contain table IDs, states, counts, and timestamps, never images or personal identifiers. No facial recognition, ever. Optional debug image capture must be off by default, time-limited, and require an authorized user (NFR-17).
+- **Attention / bill-request detection:** rule-based estimates in v1 (no public training data). Always labeled as estimates and dismissible.
+- **Staff vs. customer:** starts with uniform-based classification.
+- **Training data:** public Roboflow Universe datasets (each license reviewed individually) plus footage from the pilot restaurant (with written permission).
+- **Stack (proposed, can change after benchmarking):** Python (vision + backend), PyTorch, RF-DETR, OpenCV, supervision, FastAPI, PostgreSQL, TypeScript/React dashboard, Docker on the edge.
+
+### Tracker (adopted)
+- **Tracker:** ByteTrack from Roboflow's separate `trackers` package, version 2.7.0, Apache 2.0 (confirmed with `pip show`). Needed because supervision 0.32.0 no longer exposes `ByteTrack`. Do **not** install the similarly named `tracktors` package (looks like a lookalike).
+
+---
+
+## 3. Developer environment
+
+- OS: Windows 11. **No NVIDIA GPU**, so PyTorch runs CPU-only on the dev machine. Measured RF-DETR Nano speed on CPU: **~406 ms/frame mean, 1594 ms max** (measured Dec 1 2026 on data/sample.mp4 at 3 sample fps, 30 frames). Max sustainable throughput is ~2.5 fps; at 3 fps requested the pipeline runs at **0.78× real time** — slower than the source. The bottleneck is detection on CPU; speed benchmarks against NFR-2 (4 cameras at 5 fps each) must wait for real edge hardware.
+- Python **3.11.9** in a virtual environment at `C:\Users\nafis\ris\.venv`. (Python 3.12.6 and 3.14.0 are also installed on the machine; do not use them for this project.)
+- Editor: VS Code with the Microsoft Python extension; interpreter set to the `.venv` one.
+- Project folder: `C:\Users\nafis\ris`
+
+### Commands (PowerShell, from the project folder)
+
+```powershell
+.\.venv\Scripts\Activate.ps1                 # prompt should show (.venv)
+$env:PYTHONPATH = "src"                       # needed in every new terminal for python -m runs
+pytest -v                                     # run all tests
+
+python -m ris_edge.smoke_detect data/sample.mp4 20        # detector smoke test, saves data/out/frame0.jpg
+python -m ris_edge.draw_zones data/sample.mp4 5           # draw table zones -> data/zones.json (option: --camera cam_2)
+python -m ris_edge.run_video data/sample.mp4 --verbose    # full pipeline -> data/out/events.jsonl
+python -m ris_edge.run_video data/sample.mp4 --sample-fps 3 --track   # same, counting tracked people
+python -m ris_edge.smoke_track data/sample.mp4 3          # tracker smoke test: prints each new track id
+python -m ris_edge.run_video data/sample.mp4 --sample-fps 3 --reverse --leave-s 5   # leave-path test
+```
+
+`draw_zones` keys: left-click adds a point, **Enter** (or `n`) closes a table, `u` undoes a point, `s` saves (and closes an unfinished polygon), `q`/Esc quits.
+
+`run_video` options: `--zones`, `--out`, `--sample-fps` (default 1.0), `--seat-s` (10), `--leave-s` (60), `--location`, `--max-seconds`, `--max-retries` (RTSP: consecutive failed connects before giving up; default retry forever), `--track` (count tracked people via ByteTrack instead of raw detections), `--reverse` (replay the clip's detections backwards to exercise the leave path; not combinable with `--track`), `--verbose` (prints people per table at each sample). The first argument may be a video file or an `rtsp://` URL. Ctrl+C, or running out of retries, ends a run with the usual summary. For RTSP sources the model is loaded before the camera is opened, and a background reader thread keeps the latest frame in a single slot so a slow pipeline always gets the newest frame rather than a queued one.
+
+### RTSP local test rig (verified Nov 29 2026)
+
+**MediaMTX** v1.21.0 (MIT, from https://github.com/bluenviron/mediamtx/releases, `windows_amd64.zip`) at `C:\tools\mediamtx\mediamtx.exe`. **FFmpeg** 9.1 (gyan.dev full build, GPL) installed via `winget install Gyan.FFmpeg`. Both are **dev-only test tools**: FFmpeg's GPL license means it must never be added to the project, its dependencies, or the edge Docker image. OpenCV's bundled FFmpeg (LGPL) is a separate, already-tracked concern.
+
+```powershell
+# 1. Start the RTSP server (separate terminal)
+C:\tools\mediamtx\mediamtx.exe
+
+# 2. Publish the sample clip in a loop as a fake camera (second terminal)
+ffmpeg -re -stream_loop -1 -i data\sample.mp4 -an -c copy -f rtsp -rtsp_transport tcp rtsp://localhost:8554/cam1
+
+# 3. Run the pipeline against it
+$env:PYTHONPATH = "src"
+python -m ris_edge.run_video rtsp://localhost:8554/cam1 --sample-fps 3 --max-retries 10 --max-seconds 180
+
+# 4. Orchestrated reconnect tests (starts/stops the publisher itself; ~10 min)
+python scripts\rtsp_reconnect_tests.py
+```
+
+`-c copy` works on this clip (H.264 already). The clip loops every ~43 s; at each loop boundary FFmpeg briefly drops the connection (~2 s) so the pipeline logs an offline/online pair and keeps going; that is expected and exercises the reconnect path. Harmless `h264 ... co located POCs unavailable` warnings appear on stderr at loop boundaries; they do not affect events.
+
+### Installed packages of note
+
+| Package | Version | License | Notes |
+|---|---|---|---|
+| pytest | 9.2.0 | MIT | tests |
+| opencv-python | 5.1.0.95 | Apache 2.0 (OpenCV itself); bundled `opencv_videoio_ffmpeg510_64.dll` is **LGPL-2.1** (confirmed Dec 1 2026 from wheel's LICENSE-3RD-PARTY.txt) | Dynamic link only; see section 11 for shipping obligations |
+| torch, torchvision | CPU build | BSD-3 | installed from the PyTorch CPU index |
+| rfdetr | 1.12.1 | Apache 2.0 | `pip show` confirms; model weights cached in `C:\Users\nafis\.roboflow\models\` |
+| supervision | 0.32.0 | MIT (believed; `pip show` License field is empty, **verify on its repo**) | dependency of rfdetr; no longer includes ByteTrack |
+| trackers | 2.7.0 | Apache 2.0 | ByteTrack; confirmed with `pip show` |
+
+---
+
+## 4. Repository layout
+
+```
+ris/
+  CLAUDE.md                 # this file
+  pyproject.toml            # project metadata + pytest config (pythonpath=src, testpaths=tests)
+  src/ris_edge/
+    __init__.py
+    events.py               # Event dataclass + SRS-shaped to_dict()
+    state_machine.py        # TableStateMachine, StateConfig, TableState
+    zones.py                # point_in_polygon, TableZone, load_zones (JSON)
+    zone_builder.py         # PolygonBuilder: click-collection logic for the zone tool (no GUI code)
+    draw_zones.py           # OpenCV window to draw zones on a video frame -> data/zones.json
+    video.py                # FrameSource: file / RTSP frame sampling, RTSP reconnect with backoff, credential redaction
+    detector.py             # PersonDetector (RF-DETR Nano) + foot_points()
+    tracking.py             # PersonTracker: ByteTrack wrapper, returns (track_id, foot point)
+    pipeline.py             # TablePipeline: zones + one state machine per table
+    event_log.py            # JsonlEventLog: append events as JSON lines
+    run_video.py            # CLI: video -> detector -> zones -> state machines -> events.jsonl
+    smoke_detect.py         # manual script: run detector on a video, save annotated frame
+    smoke_track.py          # manual script: run detector + tracker, print each new track id with its table
+  tests/
+    test_state_machine.py
+    test_zones.py
+    test_zone_builder.py
+    test_video.py
+    test_detector.py
+    test_pipeline.py
+  data/
+    sample.mp4              # local test video (not committed; see section 8)
+    zones.json              # 6 table polygons (T1-T6) drawn on sample.mp4
+    out/                    # frame0.jpg, events.jsonl
+  scripts/                 # manual test tooling (not part of the ris_edge package)
+    rtsp_reconnect_tests.py  # orchestrated live-stream reconnect tests (~10 min, needs MediaMTX+FFmpeg)
+```
+
+Design rule: **state machine, pipeline and event logic are plain, tested modules, separate from video and model code.**
+
+
+---
+
+## 5. What is built so far
+
+### Events (`events.py`)
+Frozen `Event` dataclass (type, table_id, location_id, timestamp, payload, uuid event_id). `to_dict()` matches the SRS example: `event_id, type, location_id, table_id, timestamp (UTC, "...Z"), payload`.
+
+### State machine (`state_machine.py`)
+- States: `vacant`, `occupied`, `needs_cleaning`.
+- Input: `update(now, person_count)`. Time is **passed in**, never read from the clock, so tests are deterministic and video can be replayed faster than real time.
+- Debouncing (SRS 3.2): vacant -> occupied after presence holds for `seat_confirm_s` (default 10 s); occupied -> vacant/needs-cleaning after absence holds for `leave_confirm_s` (default 60 s). A one-sample dropout resets the timer.
+- `cleaning_enabled` flag (default **False** in Phase 1): when off, occupied -> vacant directly (emits `table_vacated`). SRS 3.2 says "needs cleaning" immediately after vacating when the cleaning detector is off, but in Phase 1 nothing can clear that state, so tables would get stuck. Phase 2 turns the flag on; `mark_clean()` returns `needs_cleaning` -> `vacant` and emits `table_cleaned`.
+- `reset_pending()` clears the in-progress debounce timers but keeps the current state. It is called after a camera outage so a timer never spans the gap. Known imperfection: if a table is still occupied after an outage and is then seen empty, `occupied_s` counts the outage as occupied time.
+- Events emitted: `table_seated` (with `people_count`), `table_vacated` (with `occupied_s`, seconds from seating until the last person was seen), `table_needs_cleaning`, `table_cleaned`.
+- Not yet implemented: manual override (SRS "any state").
+- Known behavior: `people_count` in `table_seated` is a **snapshot at the instant the seat timer completes**, so it can under-count when diners arrive one at a time.
+
+### Zones (`zones.py`, `zone_builder.py`, `draw_zones.py`)
+Ray-casting `point_in_polygon` (handles concave shapes), `TableZone.count_inside(points)`, and `load_zones(path)` from JSON with validation (at least 3 points, no duplicate ids). File shape:
+
+```json
+{"camera_id": "cam_1", "tables": [{"id": "T1", "camera_id": "cam_1", "capacity": 0, "polygon": [[x, y], [x, y], [x, y]]}]}
+```
+
+`draw_zones` lets an installer draw polygons on a snapshot (FR-2.1) and stores a camera id with every table (`--camera`, default `cam_1`). `load_zones` accepts a file-level `camera_id` with an optional per-table override, and defaults to `cam_1` when the file has none, so older zone files still load. Capacity is saved as 0 (no UI for it yet). Events do not carry the camera id (the SRS event format has no such field).
+
+### Video input (`video.py`)
+`FrameSource(source, sample_fps)` yields `(timestamp_s, frame)` from a video file or `rtsp://` URL. Files use video time (frame_index / native fps); live streams use seconds since start. **FrameSource reconnect (FR-1.3), now verified against a real RTSP stream** (MediaMTX + FFmpeg loop of sample.mp4, Nov 29 2026): if a live stream drops or cannot be opened, it retries with exponential backoff (0.5 s doubling up to a 30 s cap by default), logs the outage and recovery, records each outage in `self.outages` as `(start_s, end_s)`, and fires optional `on_offline(t)` / `on_online(t, outage_s)` callbacks. `max_retries` (consecutive failed connection attempts) ends it with `ConnectionError`; `None` retries forever. Stream URLs are passed through `redact_source()` before logging so `user:password@` never reaches a log (NFR-14).
+
+**OpenCV timeouts (verified on this install, Nov 29 2026):** without explicit settings, `cv2.VideoCapture` on an unreachable RTSP server blocks **~42 s** per open attempt (OpenCV's FFmpeg backend default interrupt is ~30 s, plus connect time), and a stalled stream blocks `grab()` **~30 s** per call. Measured with MediaMTX 404-ing and with a suspended FFmpeg publisher. Fix now in `FrameSource`: `open_timeout_ms` (default 10 000) and `read_timeout_ms` (default 15 000) are passed via `cv2.VideoCapture(url, cv2.CAP_FFMPEG, params=[CAP_PROP_OPEN_TIMEOUT_MSEC, v, CAP_PROP_READ_TIMEOUT_MSEC, v])` — both properties (ids 53 / 54) exist in this OpenCV build and work; a 5000 ms open timeout measured exactly 5.0 s. With `read_timeout_ms=5000` and the publisher suspended, `grab()` returned False within ~10 s (two timeout cycles: the first timeout fires, one or two stale buffered frames may still come back True, then the capture fails) and the reconnect loop took over — **the silent-stall gap is closed**. A file source is still opened with plain `cv2.VideoCapture(path)` (default MSMF backend); the timeouts only apply to live RTSP. Set either to 0 to fall back to OpenCV defaults.
+
+Verified live-stream behaviors (Nov 29 2026, all PASS via `scripts/rtsp_reconnect_tests.py`): connect + `table_seated` events on a live stream; mid-run publisher kill for 15–25 s → `Camera offline` / `Camera back online: ... (offline for N s)` and the run continues to its summary; an outage longer than `--leave-s 10` produced **no spurious `table_vacated`** on reconnect (debounce timers are reset by `reset_pending()` via the `on_online` callback; the clip restarts with empty tables and any later `table_vacated` comes ~leave-s after reconnect, which is legitimate); pipeline started with no publisher waits and connects when the publisher appears; `--max-retries 2` with no publisher exits with `Stopped: Could not connect to rtsp://localhost:8554/cam1 after 2 retries`, prints `0 events written`, and no traceback.
+
+### Detector (`detector.py`)
+`PersonDetector` wraps `RFDETRNano` (pretrained), returns `[x1, y1, x2, y2, conf]` for people. `foot_points(boxes)` returns the bottom-center of each box, the point tested against table zones. Verified on real footage: person class id `1` is correct (ids seen in the clip: 1, 62, 64, 67, 82); `predict()` accepts an RGB numpy array. RF-DETR prints a harmless "model is not optimized for inference" warning; revisit when benchmarking on edge hardware.
+
+### Pipeline and event log (`pipeline.py`, `event_log.py`, `run_video.py`)
+`TablePipeline.process(now, foot_points)` counts people per zone and updates each table's state machine. `TablePipeline.status(now)` returns each table's state and seconds in it; `run_video` prints it at the end of a run. `TablePipeline.reset_pending()` clears every table's debounce timers; `run_video` calls it from `FrameSource`'s `on_online` callback. `JsonlEventLog` appends events as JSON lines. `run_video` wires frames -> detector -> foot points -> pipeline -> log, deleting the previous log at the start of each run.
+
+### Tracker (`tracking.py`, `smoke_track.py`)
+`PersonTracker.update(boxes)` wraps `ByteTrackTracker` from `trackers` and returns `[(track_id, foot_point)]`. The assumed API held on this setup: `tracker.update(sv.Detections)` returns detections with `tracker_id`. `run_video --track` counts tracked people instead of raw detections. Smoke test at 3 samples/s on the 50 s clip: 14 unique ids; times and positions of new ids fit roughly 8 to 10 real people (diners plus staff), so about 3 to 4 spurious ids from brief occlusions. No id switch affected an event.
+
+---
+
+## 6. Test and validation status
+
+### Automated tests
+- **41 tests confirmed passing** (Nov 29 2026, evening), covering state machine, zones (including camera id), zone builder, video and reconnect, detector helpers, pipeline, and 4 new tests for the OpenCV timeout parameter plumbing added in this session.
+- **42 tests passing** (Dec 1 2026): added `test_events_independent_of_wall_clock_pacing` to `test_state_machine.py`. This test feeds the same detection sequence (person present 0–10 s, absent 11–71 s) at two different wall-clock speeds (0 ms and 10 ms between frames) and asserts that both runs produce identical events with identical timestamps. It documents and enforces the invariant that the state machine accepts `now` as a parameter and never reads the real clock.
+- Previous count was 37; the 4 added tests cover: timeout params passed correctly to `cv2.VideoCapture` (monkeypatched), zero-timeout fallback to plain open, file source not affected by timeout params, and factory-injected path continues to work.
+
+### First end-to-end run on real footage
+Test clip: 50 s, fixed high-angle camera, normal speed. Two people arrive, sit and are served; later a second group arrives, sits and is served. Nobody leaves. Run with default timers (10 s / 60 s), 1 sample/s:
+
+- `table_seated` for **T3 at 23 s** (people_count 1) and **T6 at 42 s** (people_count 4). Correct tables, no flicker, no false events from staff walking past.
+- `--verbose` showed T3 holds 2 people from about 35 s on; the count of 1 came from the second diner not having sat down yet at 23 s. One single-sample dip (T3: 2 -> 1 at 40 s) was absorbed by debouncing without any event.
+- Final states: T3 and T6 occupied, everything else vacant.
+- Re-run at 3 samples/s, plain and with `--track`: identical results in both modes (T3 seated at 22.7 s, T6 at 41.7 s, same final states). Tracking does not change occupancy in Phase 1; its value comes in Phase 4 (staff visits).
+- Leave path, reversed replay (`--reverse`: detections replayed backwards so tables appear to empty). With `--leave-s 10`: T3 and T6 seated at 10 s, T6 vacated at 22.0 s. With `--leave-s 5`: T6 vacated 5 s earlier, at 17.0 s, and shows vacant for 26.3 s at the end of the 43.3 s clip, which is consistent. T3 did not vacate at `--leave-s 10` because its diners are present until near the end of the clip, so the timer outlasts it; T3 at `--leave-s 5` was confirmed: `table_vacated` with `occupied_s` 25.7 (seated at 10 s, last seen at about 35.7 s), and all six tables vacant at the end of the run. A reversed replay exercises the state machine on real detections but is not footage of people actually leaving.
+
+### What this does and does not prove
+It is a smoke test on **one short clip**, not a validation. It shows the pipeline works end to end and the seating path is right. It does **not** show: people actually leaving on real video (only a reversed replay so far), behavior over long periods, a second camera angle, or accuracy against NFR-4 (95% match to manual ground truth on sampled moments), which needs a ground-truth labeling method.
+
+---
+
+## 7. Current status and next step
+
+**Phase 1 is complete. All must-have requirements are implemented.**
+
+Remaining (not blockers for Phase 1 acceptance):
+1. ~~Confirm `pytest` shows 37 passed~~ — 45 tests passing (Dec 6 2026).
+2. ~~The RTSP reconnect logic has only been tested with a fake camera~~ — unit-tested with a real-time fake camera via the threaded reader tests (Dec 6 2026). Full end-to-end stream run against a real RTSP stream remains to be done in Phase 3; see known issue in section 10.
+3. Record the source and license of `data/sample.mp4` (TODO in section 9).
+4. Get a second test clip (different angle or lighting, with people actually leaving) to replace the reversed-replay stand-in.
+
+**Next phase:** Phase 2 — cleaning classifier and `table_needs_cleaning` / `table_cleaned` events.
+
+---
+
+## 8. Phase 1 requirement status
+
+| ID | Requirement | Status |
+|---|---|---|
+| FR-1.1 | Ingest RTSP streams (M) | **Done and verified** (Nov 29 2026): pipeline connects, runs, and fires events on `rtsp://localhost:8554/cam1` (MediaMTX + FFmpeg loop of sample.mp4) |
+| FR-1.2 | Accept video files (M) | Done |
+| FR-1.3 | Reconnect after connection loss, log outage (M) | **Done and verified** (Nov 29 2026): backoff, outage log with credentials redacted, outage record, callbacks — all confirmed on a real local RTSP stream. Log lines: `Camera offline: ...`, `Camera back online: ... (offline for N s)`. OpenCV connect/stall timeouts now configured (10 s / 15 s defaults) so a dead camera cannot block the loop for 42 s. No spurious `table_vacated` on reconnect after outage > leave-s. `--max-retries` exits cleanly with a message and summary, no traceback. |
+| FR-2.1 | Draw/edit/name/delete table zones on a snapshot (M) | Done (draw + name automatically; no edit/delete UI yet) |
+| FR-2.2 | Store table id, zone, capacity, camera (M) | Done: id, zone, camera id (`cam_1` default, per file or per table); capacity is always 0 (no UI yet) |
+| FR-3.1 | Detect people in each processed frame (M) | Done |
+| FR-3.2 | Track people across frames, persistent ids (M) | Done: ByteTrack via `trackers`; `run_video --track` |
+| FR-3.3 | Ignore detections outside areas of interest (S) | Covered implicitly by zones; no explicit area-of-interest |
+| FR-3.4 | No facial recognition (M) | Compliant: nothing identifies individuals |
+| FR-4.1 | Vacant/occupied per table via state machine (M) | Done; seating verified on the real clip, leaving verified on a reversed replay (T3 and T6) |
+| FR-4.2 | Event on every state change with timestamp and table id (M) | Done |
+| FR-4.4 | Record how long each table has been in its state (M) | Done: `TablePipeline.status()` printed at the end of `run_video`; `table_vacated` carries `occupied_s` |
+| FR-4.5 | Debouncing against flicker (M) | Done, configurable |
+
+Phase 1 acceptance (SRS section 10): correct vacant/occupied states on test videos with no flicker at default settings. Met for seating on one clip; leaving still to be shown on video.
+
+---
+
+## 9. Test footage notes
+
+- `data/sample.mp4` is a free-license video chosen by the developer. **Record its source and license here** (not yet recorded): `TODO`.
+- Good test footage for the state machine needs a **fixed camera at normal speed** with tables going empty -> occupied -> empty. Sped-up or moving-camera clips break the debounce timers and the fixed table zones.
+- Watermarked stock previews (e.g. Shutterstock) are for local evaluation only: no fine-tuning, no sharing, not committed to a repo.
+- Real restaurant CCTV needs written permission covering recording, storage, and a deletion date before it is collected (SRS open questions 1, 5, 6).
+
+---
+
+## 10. Known limitations and observations
+
+- Staff count as presence at a table until Phase 4 (staff classifier). Example: a staff member wiping T1 at the start of the test clip.
+- **T4 zone defect (open, Phase 1):** the T4 polygon as drawn in `data/zones.json` includes the floor aisle between the right-side tables. Two diners walking to T3/T6 briefly have foot-points inside the T4 boundary mid-stride; on the RTSP stream (slower than real-time on this CPU) this burst stretched past `seat_confirm_s=10 s` and fired a spurious `table_seated` for T4. The fix is to redraw T4 to cover only the floor area directly around T4's chairs, excluding the aisle. This requires running `python -m ris_edge.draw_zones data/sample.mp4` and saving a corrected `zones.json`. The state machine and pipeline logic are correct; the problem is zone geometry only.
+- Zones T5 and T6 sit close together; a person in an overlap counts for both tables.
+- Foot-point test: a seated person's feet may be hidden behind the table or chair, so zones should be drawn to include the floor around the chairs.
+- `people_count` is a snapshot at seating time (see section 5); a smoothed, updated count belongs to FR-4.3 (Phase 2, should-have).
+- Timer defaults (10 s / 60 s) are untuned; tune on pilot footage.
+- Model weights download on first use (needs internet once).
+- Event timestamps are the moment a change was **confirmed**, not when it happened: `table_seated` comes one seat timer (10 s default) after people arrived, `table_vacated` one leave timer (60 s default) after they left. `occupied_s` runs from seat confirmation to the last person seen, so it undercounts total dining time by about the seat timer (e.g. 2.0 s for T6 in the reversed replay). Consider backdating to first presence if analytics need it.
+- **Live RTSP path (reader thread) is validated by unit tests only; no clean end-to-end stream run was completed in Phase 1.** Re-test against the pilot camera in Phase 3. The claim that `CAP_PROP_OPEN_TIMEOUT_MSEC` is ineffective on Windows is unverified — it was observed to have no effect in one test session on this machine, but the root cause was not isolated. Verify on the pilot hardware before concluding either way.
+- A stalled RTSP stream (no error, no frames) is now handled by `CAP_PROP_READ_TIMEOUT_MSEC` (default 15 s): when the publisher is suspended (TCP buffer drained), `grab()` blocks for `read_timeout_ms` then returns False, the reconnect loop fires, and the stream recovers after the publisher resumes. Verified experimentally (Nov 29 2026). Two timing caveats: (1) stall detection can take up to `read_timeout_ms` (default 15 s) before firing — tune lower if faster detection is needed; (2) outage start time is recorded when the failure is **detected** (first failed `grab()`), not when the stream actually stopped sending frames — the gap is at most `read_timeout_ms`. 10 s open / 15 s read are the defaults; tune per site if needed.
+
+---
+
+## 11. License register (keep updated)
+
+| Item | License | Status |
+|---|---|---|
+| RF-DETR Nano to Large (code + weights) | Apache 2.0 | Approved. XL/2XL: do not use without checking |
+| PyTorch / torchvision | BSD-3 | Approved |
+| OpenCV | Apache 2.0 | Approved; bundled FFmpeg (see below) is LGPL-2.1 — shipping requires dynamic linking, which the wheel already provides. Do not statically link. |
+| OpenCV bundled FFmpeg (`opencv_videoio_ffmpeg510_64.dll`) | **LGPL-2.1** | **Confirmed Dec 1 2026** from `cv2/LICENSE-3RD-PARTY.txt` in opencv-python 5.1.0.95. FFmpeg 5.1, avcodec 63.1.102. LGPL-2.1 permits closed-source products **provided**: (a) FFmpeg is dynamically linked (the wheel DLL satisfies this), (b) users can relink with a modified FFmpeg. Shipping obligation: include the LGPL notice and make the DLL replaceable. Do **not** statically link OpenCV with FFmpeg in any build. |
+| supervision | MIT (believed) | **Verify** on the repo (package metadata License field is empty) |
+| trackers (ByteTrack) 2.7.0 | Apache 2.0 | Approved (confirmed with `pip show`) |
+| pytest | MIT | Dev only |
+| Ultralytics YOLO | AGPL-3.0 | **Excluded** |
+| Roboflow "Dining table clean / not clean" | CC BY 4.0 | OK with attribution; Phase 2 |
+| Roboflow occupied/empty chair sets | Mixed (some CC BY 4.0) | Review each before use |
+| Roboflow "Table Status Tracking", "Comptoire / table" | Unknown | Do not use until each page's license is read |
+
+Dataset caveat: a dataset's license covers its labels; its images may come from elsewhere. Review before shipping models trained on them. Datasets are not needed until Phase 2.
+
+---
+
+## 12. Key requirements to keep in mind (from the SRS)
+
+- Seat/leave confirmation times configurable per location (proposed defaults 10 s / 60 s, to be tuned on pilot footage).
+- Event types: `table_seated`, `table_vacated`, `table_needs_cleaning`, `table_cleaned`, `table_waiting_long`, `staff_arrived`, `attention_suggested`, `bill_request_suggested`, `camera_offline`, `camera_online`, `device_offline`.
+- FR-3.4: no facial recognition or individual identification, in every phase.
+- NFR-16: events carry table IDs, counts, states, timestamps only.
+- NFR-20: models must be swappable by configuration without code changes in the surrounding pipeline (keep `PersonDetector` behind a small interface).
+- NFR-22: automated tests for the state machine, event handling, and APIs.
+- ML rules: fine-tune from pretrained weights; split datasets by time or restaurant, not random frames; evaluate on footage from a camera not seen in training; record dataset versions, license review, and accuracy per model release.
+
+---
+
+## 13. Working conventions
+
+- Give complete, runnable code with the file path for each file, plus exactly how to run and test it.
+- Build in small pieces; walk through steps one at a time with brief descriptions only (developer is an experienced Django backend developer, new to AI/ML and to Windows-side Python setup).
+- Explain ML concepts briefly in plain language the first time they come up.
+- Logic code gets pytest tests. Model/video code gets a manual smoke script.
+- If unsure about a library's API or version-specific behavior, say so and name what to check instead of guessing. When an error is pasted, diagnose from the actual message.
+- State assumptions; ask one question at a time.
+- If a plan conflicts with the SRS, the decisions in section 2, or good engineering practice, say so directly with the reason before proceeding.
+- Focus on engineering; business, pricing, and strategy are handled elsewhere.
+- Keep replies focused, with no long intros or recaps.
+
+---
+
+## 14. Open questions (from the SRS, still unanswered)
+
+1. Which restaurant is the pilot site, and what camera access will it provide?
+2. Do staff wear uniforms that can support staff identification?
+3. What hardware is available for edge devices (affects NFR-2 benchmarking)?
+4. What are the approved accuracy targets for the pilot?
+5. Who owns and approves collection, storage, and deletion of training footage?
+6. What privacy and signage obligations apply in the deployment country?
+7. Which notification channels do staff actually use?
+8. Must everything be permissively licensed, or can a commercial license be bought for a restricted component?

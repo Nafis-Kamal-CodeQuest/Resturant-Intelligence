@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+data/out/
+data/sample.mp4
+*.egg-info/
+dist/
+build/
+auto.crt
+auto.key

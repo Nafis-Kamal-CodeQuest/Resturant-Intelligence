@@ -1,0 +1,364 @@
+"""
+extract_crops.py — extract labelled table crops from training videos.
+
+Usage
+-----
+    python -m ris_edge.extract_crops data/raw \\
+        --zones-dir data/zones \\
+        --out data/cleaning \\
+        --every-s 2
+
+Input video naming convention
+------------------------------
+    <session>_<table>_<state>_<n>.mp4
+    state must be "clean" or "notclean"
+
+Zones
+-----
+    <zones-dir>/<session>.json  — standard zones.json format
+
+Crop
+----
+    Bounding rectangle of the table polygon + 10 % padding on each side.
+
+Person filtering
+----------------
+    Frames with any detected person in the zone are skipped by default.
+    Pass --keep-people to disable.  PersonDetector is injectable so tests
+    never load the model.
+
+Near-duplicate filtering
+------------------------
+    A frame is skipped if its mean absolute pixel difference from the last
+    kept frame (for the same video) is below --dup-threshold (default 4.0).
+
+Output
+------
+    <out>/<session>/<label>/<session>_<table>_<t:.1f>s.jpg   JPEG quality 95
+    <out>/manifest.csv   path, session, table, label, source_video, time_s
+
+Libraries used
+--------------
+    OpenCV (Apache 2.0) — video reading, image crop, JPEG encode.
+    numpy  (BSD-3)       — pixel difference calculation.
+    No new libraries introduced.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import logging
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Iterator
+
+import cv2
+import numpy as np
+
+from .zones import TableZone, load_zones
+
+log = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Pure logic — no model, no I/O (tested without the model)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class VideoMeta:
+    session: str
+    table: str
+    label: str   # "clean" or "notclean"
+
+
+_NAME_RE = re.compile(
+    r"^(?P<session>.+?)_(?P<table>[^_]+)_(?P<state>clean|notclean)_\d+$",
+    re.IGNORECASE,
+)
+
+
+def parse_video_name(stem: str) -> VideoMeta:
+    """Parse '<session>_<table>_<state>_<n>' from a video file stem.
+
+    Raises ValueError if the name does not match the convention.
+    """
+    m = _NAME_RE.match(stem)
+    if m is None:
+        raise ValueError(
+            f"Video name {stem!r} does not match <session>_<table>_<state>_<n>. "
+            "state must be 'clean' or 'notclean'."
+        )
+    return VideoMeta(
+        session=m.group("session"),
+        table=m.group("table"),
+        label=m.group("state").lower(),
+    )
+
+
+def polygon_crop_rect(
+    polygon: list[tuple[float, float]],
+    frame_w: int,
+    frame_h: int,
+    padding: float = 0.10,
+) -> tuple[int, int, int, int]:
+    """Return (x1, y1, x2, y2) for the padded bounding box of a polygon,
+    clamped to the frame dimensions.
+
+    padding=0.10 means 10 % of the bounding-box width/height on each side.
+    """
+    xs = [p[0] for p in polygon]
+    ys = [p[1] for p in polygon]
+    bx1, by1, bx2, by2 = min(xs), min(ys), max(xs), max(ys)
+    pw = (bx2 - bx1) * padding
+    ph = (by2 - by1) * padding
+    x1 = max(0, int(bx1 - pw))
+    y1 = max(0, int(by1 - ph))
+    x2 = min(frame_w, int(bx2 + pw + 0.5))
+    y2 = min(frame_h, int(by2 + ph + 0.5))
+    return x1, y1, x2, y2
+
+
+def is_near_duplicate(
+    frame: np.ndarray,
+    reference: np.ndarray | None,
+    threshold: float,
+) -> bool:
+    """True if mean absolute pixel difference between frame and reference is
+    below threshold.  Returns False when reference is None (first frame kept).
+    """
+    if reference is None:
+        return False
+    diff = np.mean(np.abs(frame.astype(np.float32) - reference.astype(np.float32)))
+    return float(diff) < threshold
+
+
+def sample_video_frames(
+    path: Path,
+    every_s: float,
+) -> Iterator[tuple[float, np.ndarray]]:
+    """Yield (time_s, frame_bgr) sampled at approximately every_s intervals."""
+    cap = cv2.VideoCapture(str(path))
+    if not cap.isOpened():
+        raise IOError(f"Cannot open video: {path}")
+    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    step = max(1, round(fps * every_s))
+    frame_idx = 0
+    try:
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+            if frame_idx % step == 0:
+                yield frame_idx / fps, frame
+            frame_idx += 1
+    finally:
+        cap.release()
+
+
+# ---------------------------------------------------------------------------
+# Detector protocol — injectable so tests never touch the model
+# ---------------------------------------------------------------------------
+
+class _DetectorProtocol:
+    """Structural type: any object with detect(frame_bgr) -> ndarray."""
+    def detect(self, frame_bgr: np.ndarray) -> np.ndarray: ...  # pragma: no cover
+
+
+def _any_person_in_zone(
+    detector: _DetectorProtocol,
+    frame_bgr: np.ndarray,
+    zone: TableZone,
+) -> bool:
+    boxes = detector.detect(frame_bgr)
+    if len(boxes) == 0:
+        return False
+    foot_pts = [((float(b[0]) + float(b[2])) / 2, float(b[3])) for b in boxes]
+    return zone.count_inside(foot_pts) > 0
+
+
+# ---------------------------------------------------------------------------
+# Per-video processing
+# ---------------------------------------------------------------------------
+
+@dataclass
+class CropRecord:
+    path: str          # relative to out_dir
+    session: str
+    table: str
+    label: str
+    source_video: str  # filename only
+    time_s: float
+
+
+def process_video(
+    video_path: Path,
+    zone: TableZone,
+    out_dir: Path,
+    meta: VideoMeta,
+    every_s: float,
+    dup_threshold: float,
+    detector: _DetectorProtocol | None,
+    keep_people: bool,
+    padding: float = 0.10,
+) -> list[CropRecord]:
+    """Sample one video, skip people/duplicates, save crops, return records."""
+    dest = out_dir / meta.session / meta.label
+    dest.mkdir(parents=True, exist_ok=True)
+
+    records: list[CropRecord] = []
+    last_kept: np.ndarray | None = None
+
+    for time_s, frame in sample_video_frames(video_path, every_s):
+        h, w = frame.shape[:2]
+        x1, y1, x2, y2 = polygon_crop_rect(zone.polygon, w, h, padding)
+        crop = frame[y1:y2, x1:x2]
+        if crop.size == 0:
+            log.warning("Empty crop at %.1fs in %s — skipping", time_s, video_path.name)
+            continue
+
+        # Person filter
+        if not keep_people and detector is not None:
+            if _any_person_in_zone(detector, frame, zone):
+                log.debug("Person in zone at %.1fs — skipping", time_s)
+                continue
+
+        # Near-duplicate filter
+        if is_near_duplicate(crop, last_kept, dup_threshold):
+            log.debug("Near-duplicate at %.1fs — skipping", time_s)
+            continue
+
+        # Save
+        fname = f"{meta.session}_{meta.table}_{time_s:.1f}s.jpg"
+        fpath = dest / fname
+        cv2.imwrite(str(fpath), crop, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        last_kept = crop
+
+        rel = str(fpath.relative_to(out_dir))
+        records.append(CropRecord(
+            path=rel,
+            session=meta.session,
+            table=meta.table,
+            label=meta.label,
+            source_video=video_path.name,
+            time_s=time_s,
+        ))
+
+    return records
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    p = argparse.ArgumentParser(
+        description="Extract labelled table crops from training videos."
+    )
+    p.add_argument("raw_dir", help="directory of input .mp4 files")
+    p.add_argument("--zones-dir", required=True,
+                   help="directory containing <session>.json zone files")
+    p.add_argument("--out", required=True, help="output root directory")
+    p.add_argument("--every-s", type=float, default=2.0,
+                   help="sample one frame every N video seconds (default 2)")
+    p.add_argument("--dup-threshold", type=float, default=4.0,
+                   help="skip frame if mean abs pixel diff from last kept is below this "
+                        "(default 4.0; 0 disables)")
+    p.add_argument("--keep-people", action="store_true",
+                   help="do not skip frames that contain a person in the zone")
+    p.add_argument("--label", default=None,
+                   help="override the label for all videos (useful with sample.mp4)")
+    p.add_argument("--padding", type=float, default=0.10,
+                   help="fractional padding around the polygon bounding box (default 0.10)")
+    args = p.parse_args()
+
+    raw_dir = Path(args.raw_dir)
+    zones_dir = Path(args.zones_dir)
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    videos = sorted(raw_dir.glob("*.mp4"))
+    if not videos:
+        log.warning("No .mp4 files found in %s", raw_dir)
+        return
+
+    # Load detector once (lazy import keeps tests fast)
+    detector: _DetectorProtocol | None = None
+    if not args.keep_people:
+        from .detector import PersonDetector
+        detector = PersonDetector()
+
+    all_records: list[CropRecord] = []
+    counts: dict[str, dict[str, int]] = {}  # session -> label -> count
+
+    for video_path in videos:
+        try:
+            meta = parse_video_name(video_path.stem)
+        except ValueError as e:
+            log.warning("Skipping %s: %s", video_path.name, e)
+            continue
+
+        if args.label:
+            meta = VideoMeta(meta.session, meta.table, args.label)
+
+        zone_file = zones_dir / f"{meta.session}.json"
+        if not zone_file.exists():
+            log.warning("No zone file for session %r (%s) — skipping %s",
+                        meta.session, zone_file, video_path.name)
+            continue
+
+        zones = load_zones(zone_file)
+        zone_map = {z.table_id: z for z in zones}
+        if meta.table not in zone_map:
+            log.warning("Table %r not found in %s — skipping %s",
+                        meta.table, zone_file, video_path.name)
+            continue
+
+        log.info("Processing %s  session=%s table=%s label=%s",
+                 video_path.name, meta.session, meta.table, meta.label)
+        records = process_video(
+            video_path=video_path,
+            zone=zone_map[meta.table],
+            out_dir=out_dir,
+            meta=meta,
+            every_s=args.every_s,
+            dup_threshold=args.dup_threshold,
+            detector=detector,
+            keep_people=args.keep_people,
+            padding=args.padding,
+        )
+        all_records.extend(records)
+        counts.setdefault(meta.session, {})
+        counts[meta.session][meta.label] = (
+            counts[meta.session].get(meta.label, 0) + len(records)
+        )
+
+    # Write manifest
+    manifest_path = out_dir / "manifest.csv"
+    with manifest_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(
+            f, fieldnames=["path", "session", "table", "label", "source_video", "time_s"]
+        )
+        writer.writeheader()
+        for r in all_records:
+            writer.writerow({
+                "path": r.path,
+                "session": r.session,
+                "table": r.table,
+                "label": r.label,
+                "source_video": r.source_video,
+                "time_s": f"{r.time_s:.3f}",
+            })
+
+    # Summary
+    print(f"\n{len(all_records)} crops written to {out_dir}")
+    print(f"Manifest: {manifest_path}")
+    for session, labels in sorted(counts.items()):
+        total = sum(labels.values())
+        breakdown = "  ".join(f"{lbl}={n}" for lbl, n in sorted(labels.items()))
+        print(f"  {session}: {total} ({breakdown})")
+
+
+if __name__ == "__main__":
+    main()

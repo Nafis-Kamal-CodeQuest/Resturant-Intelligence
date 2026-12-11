@@ -30,6 +30,9 @@ def main() -> None:
                    help="count tracked people (ByteTrack) instead of raw detections")
     p.add_argument("--reverse", action="store_true",
                    help="replay the clip's detections backwards (tests the leave path)")
+    p.add_argument("--cleaning", action="store_true", default=False,
+                   help="enable cleaning detection (pending-verdict sub-state); "
+                        "requires a classifier to pass clean_observations to the pipeline")
     p.add_argument("--verbose", action="store_true",
                    help="print people count per table at every sample")
     args = p.parse_args()
@@ -40,7 +43,11 @@ def main() -> None:
     log = JsonlEventLog(args.out)
     pipeline = TablePipeline(
         load_zones(args.zones), args.location,
-        StateConfig(seat_confirm_s=args.seat_s, leave_confirm_s=args.leave_s),
+        StateConfig(
+            seat_confirm_s=args.seat_s,
+            leave_confirm_s=args.leave_s,
+            cleaning_enabled=args.cleaning,
+        ),
     )
     # Load the model before opening the camera so the stream isn't running
     # unread during the ~6 s model initialisation.

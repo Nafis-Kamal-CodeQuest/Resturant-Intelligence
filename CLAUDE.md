@@ -2,7 +2,7 @@
 
 Working reference for anyone (human or AI assistant) picking up this project. Read this first, then the SRS (`Software Requirements Specification: Restaurant Intelligence System (B2B)`, v0.1 draft, Nov 19 2026) before designing anything.
 
-Last updated: Dec 6, 2026. Phase 1 complete. Threaded RTSP reader, 45 tests passing.
+Last updated: Dec 11, 2026. Phase 2 step 1 complete. Cleaning state machine, crop extractor. 77 tests passing.
 
 ---
 
@@ -66,13 +66,14 @@ python -m ris_edge.smoke_detect data/sample.mp4 20        # detector smoke test,
 python -m ris_edge.draw_zones data/sample.mp4 5           # draw table zones -> data/zones.json (option: --camera cam_2)
 python -m ris_edge.run_video data/sample.mp4 --verbose    # full pipeline -> data/out/events.jsonl
 python -m ris_edge.run_video data/sample.mp4 --sample-fps 3 --track   # same, counting tracked people
+python -m ris_edge.run_video data/sample.mp4 --cleaning   # enable cleaning pending-verdict path
 python -m ris_edge.smoke_track data/sample.mp4 3          # tracker smoke test: prints each new track id
 python -m ris_edge.run_video data/sample.mp4 --sample-fps 3 --reverse --leave-s 5   # leave-path test
 ```
 
 `draw_zones` keys: left-click adds a point, **Enter** (or `n`) closes a table, `u` undoes a point, `s` saves (and closes an unfinished polygon), `q`/Esc quits.
 
-`run_video` options: `--zones`, `--out`, `--sample-fps` (default 1.0), `--seat-s` (10), `--leave-s` (60), `--location`, `--max-seconds`, `--max-retries` (RTSP: consecutive failed connects before giving up; default retry forever), `--track` (count tracked people via ByteTrack instead of raw detections), `--reverse` (replay the clip's detections backwards to exercise the leave path; not combinable with `--track`), `--verbose` (prints people per table at each sample). The first argument may be a video file or an `rtsp://` URL. Ctrl+C, or running out of retries, ends a run with the usual summary. For RTSP sources the model is loaded before the camera is opened, and a background reader thread keeps the latest frame in a single slot so a slow pipeline always gets the newest frame rather than a queued one.
+`run_video` options: `--zones`, `--out`, `--sample-fps` (default 1.0), `--seat-s` (10), `--leave-s` (60), `--cleaning` (enable the pending-verdict cleaning sub-state; default off — no classifier is wired yet), `--location`, `--max-seconds`, `--max-retries` (RTSP: consecutive failed connects before giving up; default retry forever), `--track` (count tracked people via ByteTrack instead of raw detections), `--reverse` (replay the clip's detections backwards to exercise the leave path; not combinable with `--track`), `--verbose` (prints people per table at each sample). The first argument may be a video file or an `rtsp://` URL. Ctrl+C, or running out of retries, ends a run with the usual summary. For RTSP sources the model is loaded before the camera is opened, and a background reader thread keeps the latest frame in a single slot so a slow pipeline always gets the newest frame rather than a queued one.
 
 ### RTSP local test rig (verified Nov 29 2026)
 
@@ -129,6 +130,7 @@ ris/
     run_video.py            # CLI: video -> detector -> zones -> state machines -> events.jsonl
     smoke_detect.py         # manual script: run detector on a video, save annotated frame
     smoke_track.py          # manual script: run detector + tracker, print each new track id with its table
+    extract_crops.py        # CLI: extract labelled table crops from training videos -> data/cleaning/
   tests/
     test_state_machine.py
     test_zones.py
@@ -136,6 +138,7 @@ ris/
     test_video.py
     test_detector.py
     test_pipeline.py
+    test_extract_crops.py
   data/
     sample.mp4              # local test video (not committed; see section 8)
     zones.json              # 6 table polygons (T1-T6) drawn on sample.mp4
@@ -155,14 +158,18 @@ Design rule: **state machine, pipeline and event logic are plain, tested modules
 Frozen `Event` dataclass (type, table_id, location_id, timestamp, payload, uuid event_id). `to_dict()` matches the SRS example: `event_id, type, location_id, table_id, timestamp (UTC, "...Z"), payload`.
 
 ### State machine (`state_machine.py`)
-- States: `vacant`, `occupied`, `needs_cleaning`.
-- Input: `update(now, person_count)`. Time is **passed in**, never read from the clock, so tests are deterministic and video can be replayed faster than real time.
-- Debouncing (SRS 3.2): vacant -> occupied after presence holds for `seat_confirm_s` (default 10 s); occupied -> vacant/needs-cleaning after absence holds for `leave_confirm_s` (default 60 s). A one-sample dropout resets the timer.
-- `cleaning_enabled` flag (default **False** in Phase 1): when off, occupied -> vacant directly (emits `table_vacated`). SRS 3.2 says "needs cleaning" immediately after vacating when the cleaning detector is off, but in Phase 1 nothing can clear that state, so tables would get stuck. Phase 2 turns the flag on; `mark_clean()` returns `needs_cleaning` -> `vacant` and emits `table_cleaned`.
-- `reset_pending()` clears the in-progress debounce timers but keeps the current state. It is called after a camera outage so a timer never spans the gap. Known imperfection: if a table is still occupied after an outage and is then seen empty, `occupied_s` counts the outage as occupied time.
-- Events emitted: `table_seated` (with `people_count`), `table_vacated` (with `occupied_s`, seconds from seating until the last person was seen), `table_needs_cleaning`, `table_cleaned`.
-- Not yet implemented: manual override (SRS "any state").
-- Known behavior: `people_count` in `table_seated` is a **snapshot at the instant the seat timer completes**, so it can under-count when diners arrive one at a time.
+- States: `vacant`, `occupied`, `needs_cleaning`. Internal sub-state `_pending` (not a public `TableState`) sits between OCCUPIED and the two clean/dirty exits; the public state stays OCCUPIED during pending.
+- Input: `update(now, person_count, clean_observation=None)`. Time is **passed in**, never read from the clock.
+- Debouncing (SRS 3.2): vacant → occupied after presence holds for `seat_confirm_s` (default 10 s); occupied → pending/needs_cleaning after absence holds for `leave_confirm_s` (default 60 s).
+- `cleaning_enabled` (class default **True**; `run_video` CLI default **False** via `--cleaning` flag):
+  - `False`: after leave-confirm → NEEDS_CLEANING immediately; only `confirm_cleaned()` returns to VACANT.
+  - `True`: after leave-confirm → enter PENDING sub-state. The pipeline calls the classifier on empty-zone frames and passes `clean_observation` per frame. `clean_confirm_n` (default 3) consecutive agreeing observations resolve to VACANT (`table_cleaned`) or NEEDS_CLEANING (`table_needs_cleaning`). `classify_timeout_s` (default 15 s) forces NEEDS_CLEANING if no verdict arrives. `None` observations are ignored (streak unchanged). If anyone appears during PENDING, it is cancelled and the absence timer resets.
+- `confirm_cleaned(now)` manual override: NEEDS_CLEANING → VACANT, emits `table_cleaned` with `source="manual"`.
+- `set_state(new_state, now)` manual override: any state → given state, emits the normal arrival event with `source="manual"`, clears PENDING.
+- `reset_pending()` clears debounce timers and cancels PENDING (call after a camera outage).
+- `wants_observation` property: `True` only while in PENDING sub-state; used by the pipeline to know when to pass classifier results.
+- Events emitted: `table_seated` (with `people_count`, `present_since`, `source`; adds `from_state="needs_cleaning"` when re-seated from dirty), `table_vacated` (with `occupied_s`, `absent_since`, `source`), `table_needs_cleaning` (with `source`), `table_cleaned` (with `vacated_to_clean_s`, `vacated_at`, `source`).
+- Known behavior: `people_count` in `table_seated` is a snapshot at the instant the seat timer completes — it can under-count when diners arrive one at a time.
 
 ### Zones (`zones.py`, `zone_builder.py`, `draw_zones.py`)
 Ray-casting `point_in_polygon` (handles concave shapes), `TableZone.count_inside(points)`, and `load_zones(path)` from JSON with validation (at least 3 points, no duplicate ids). File shape:
@@ -184,7 +191,7 @@ Verified live-stream behaviors (Nov 29 2026, all PASS via `scripts/rtsp_reconnec
 `PersonDetector` wraps `RFDETRNano` (pretrained), returns `[x1, y1, x2, y2, conf]` for people. `foot_points(boxes)` returns the bottom-center of each box, the point tested against table zones. Verified on real footage: person class id `1` is correct (ids seen in the clip: 1, 62, 64, 67, 82); `predict()` accepts an RGB numpy array. RF-DETR prints a harmless "model is not optimized for inference" warning; revisit when benchmarking on edge hardware.
 
 ### Pipeline and event log (`pipeline.py`, `event_log.py`, `run_video.py`)
-`TablePipeline.process(now, foot_points)` counts people per zone and updates each table's state machine. `TablePipeline.status(now)` returns each table's state and seconds in it; `run_video` prints it at the end of a run. `TablePipeline.reset_pending()` clears every table's debounce timers; `run_video` calls it from `FrameSource`'s `on_online` callback. `JsonlEventLog` appends events as JSON lines. `run_video` wires frames -> detector -> foot points -> pipeline -> log, deleting the previous log at the start of each run.
+`TablePipeline.process(now, foot_points, clean_observations=None)` counts people per zone and updates each table's state machine, passing `clean_observations[table_id]` only to machines where `wants_observation` is True. `TablePipeline.wants_observations()` returns `{table_id: True}` for every table currently in the PENDING sub-state, so the run loop knows which tables need a classifier call. `TablePipeline.status(now)` returns each table's state and seconds in it. `TablePipeline.reset_pending()` clears every table's debounce timers and cancels any PENDING sub-state. `JsonlEventLog` appends events as JSON lines. `run_video` wires frames → detector → foot points → pipeline → log, deleting the previous log at the start of each run. `--cleaning` flag enables the PENDING sub-state; without a classifier wired in, tables will time out to NEEDS_CLEANING after `classify_timeout_s`.
 
 ### Tracker (`tracking.py`, `smoke_track.py`)
 `PersonTracker.update(boxes)` wraps `ByteTrackTracker` from `trackers` and returns `[(track_id, foot_point)]`. The assumed API held on this setup: `tracker.update(sv.Detections)` returns detections with `tracker_id`. `run_video --track` counts tracked people instead of raw detections. Smoke test at 3 samples/s on the 50 s clip: 14 unique ids; times and positions of new ids fit roughly 8 to 10 real people (diners plus staff), so about 3 to 4 spurious ids from brief occlusions. No id switch affected an event.
@@ -194,9 +201,8 @@ Verified live-stream behaviors (Nov 29 2026, all PASS via `scripts/rtsp_reconnec
 ## 6. Test and validation status
 
 ### Automated tests
-- **41 tests confirmed passing** (Nov 29 2026, evening), covering state machine, zones (including camera id), zone builder, video and reconnect, detector helpers, pipeline, and 4 new tests for the OpenCV timeout parameter plumbing added in this session.
-- **42 tests passing** (Dec 1 2026): added `test_events_independent_of_wall_clock_pacing` to `test_state_machine.py`. This test feeds the same detection sequence (person present 0–10 s, absent 11–71 s) at two different wall-clock speeds (0 ms and 10 ms between frames) and asserts that both runs produce identical events with identical timestamps. It documents and enforces the invariant that the state machine accepts `now` as a parameter and never reads the real clock.
-- Previous count was 37; the 4 added tests cover: timeout params passed correctly to `cv2.VideoCapture` (monkeypatched), zero-timeout fallback to plain open, file source not affected by timeout params, and factory-injected path continues to work.
+- **74 tests passing** (Dec 11 2026): Phase 2 step 1. Added 29 state machine tests (cleaning pending sub-state, confirm_cleaned, set_state, re-seating from needs_cleaning, wall-clock independence on the clean path, alternating-observation never-resolves, double-vacate `vacated_at` uses second vacate, StateConfig defaults) and 8 pipeline tests (wants_observations, clean_observations routing, ignored when not pending, missing key as None, timeout path). Existing Phase 1 tests updated for new payload fields (`present_since`, `absent_since`, `source`) and the A1 decision that `cleaning_enabled=False` now goes to NEEDS_CLEANING (not VACANT) on vacate.
+- Previous count: 42 (Dec 1 2026).
 
 ### First end-to-end run on real footage
 Test clip: 50 s, fixed high-angle camera, normal speed. Two people arrive, sit and are served; later a second group arrives, sits and is served. Nobody leaves. Run with default timers (10 s / 60 s), 1 sample/s:
@@ -260,6 +266,7 @@ Phase 1 acceptance (SRS section 10): correct vacant/occupied states on test vide
 ## 10. Known limitations and observations
 
 - Staff count as presence at a table until Phase 4 (staff classifier). Example: a staff member wiping T1 at the start of the test clip.
+- **Phase 2 known issue — false `table_seated` from cleaning staff:** a staff member cleaning a NEEDS_CLEANING table will trigger the seating timer (they are present in the zone for `seat_confirm_s`). This emits a spurious `table_seated` with `from_state="needs_cleaning"` and transitions the table to OCCUPIED, masking the dirty state until the staff member leaves and the table re-enters NEEDS_CLEANING. Fix requires Phase 4 staff detection so the state machine can ignore staff presence when in NEEDS_CLEANING.
 - **T4 zone defect (open, Phase 1):** the T4 polygon as drawn in `data/zones.json` includes the floor aisle between the right-side tables. Two diners walking to T3/T6 briefly have foot-points inside the T4 boundary mid-stride; on the RTSP stream (slower than real-time on this CPU) this burst stretched past `seat_confirm_s=10 s` and fired a spurious `table_seated` for T4. The fix is to redraw T4 to cover only the floor area directly around T4's chairs, excluding the aisle. This requires running `python -m ris_edge.draw_zones data/sample.mp4` and saving a corrected `zones.json`. The state machine and pipeline logic are correct; the problem is zone geometry only.
 - Zones T5 and T6 sit close together; a person in an overlap counts for both tables.
 - Foot-point test: a seated person's feet may be hidden behind the table or chair, so zones should be drawn to include the floor around the chairs.

@@ -18,7 +18,9 @@ import pytest
 
 from ris_edge.extract_crops import (
     CropRecord,
+    ProcessStats,
     VideoMeta,
+    _box_overlaps_rect,
     is_near_duplicate,
     parse_video_name,
     polygon_crop_rect,
@@ -175,7 +177,7 @@ def _make_frames(n: int, vary: bool = True) -> list[tuple[float, np.ndarray]]:
 def test_process_video_saves_crops(tmp_path):
     frames = _make_frames(5)
     with patch("ris_edge.extract_crops.sample_video_frames", return_value=iter(frames)):
-        records = process_video(
+        records, stats = process_video(
             video_path=Path("dummy.mp4"),
             zone=_ZONE,
             out_dir=tmp_path,
@@ -186,6 +188,7 @@ def test_process_video_saves_crops(tmp_path):
             keep_people=False,
         )
     assert len(records) == 5
+    assert stats.kept == 5
     for r in records:
         assert Path(tmp_path / r.path).exists()
 
@@ -193,7 +196,7 @@ def test_process_video_saves_crops(tmp_path):
 def test_process_video_output_path_structure(tmp_path):
     frames = _make_frames(1)
     with patch("ris_edge.extract_crops.sample_video_frames", return_value=iter(frames)):
-        records = process_video(
+        records, _ = process_video(
             video_path=Path("dummy.mp4"),
             zone=_ZONE,
             out_dir=tmp_path,
@@ -215,7 +218,7 @@ def test_process_video_output_path_structure(tmp_path):
 def test_process_video_skips_people(tmp_path):
     frames = _make_frames(5)
     with patch("ris_edge.extract_crops.sample_video_frames", return_value=iter(frames)):
-        records = process_video(
+        records, stats = process_video(
             video_path=Path("dummy.mp4"),
             zone=_ZONE,
             out_dir=tmp_path,
@@ -226,12 +229,14 @@ def test_process_video_skips_people(tmp_path):
             keep_people=False,
         )
     assert records == []
+    assert stats.skipped_people == 5
+    assert stats.kept == 0
 
 
 def test_process_video_keep_people_ignores_detector(tmp_path):
     frames = _make_frames(5)
     with patch("ris_edge.extract_crops.sample_video_frames", return_value=iter(frames)):
-        records = process_video(
+        records, stats = process_video(
             video_path=Path("dummy.mp4"),
             zone=_ZONE,
             out_dir=tmp_path,
@@ -242,6 +247,7 @@ def test_process_video_keep_people_ignores_detector(tmp_path):
             keep_people=True,                    # but keep_people overrides
         )
     assert len(records) == 5
+    assert stats.skipped_people == 0
 
 
 def test_process_video_near_duplicate_filter(tmp_path):
@@ -251,7 +257,7 @@ def test_process_video_near_duplicate_filter(tmp_path):
     frames = [(float(i * 2), base.copy()) for i in range(5)]
     frames.append((10.0, different))
     with patch("ris_edge.extract_crops.sample_video_frames", return_value=iter(frames)):
-        records = process_video(
+        records, stats = process_video(
             video_path=Path("dummy.mp4"),
             zone=_ZONE,
             out_dir=tmp_path,
@@ -263,6 +269,8 @@ def test_process_video_near_duplicate_filter(tmp_path):
         )
     # Only frame 0 (first) and frame 5 (different) should be kept.
     assert len(records) == 2
+    assert stats.kept == 2
+    assert stats.skipped_dup == 4
     assert records[0].time_s == 0.0
     assert records[1].time_s == 10.0
 
@@ -270,7 +278,7 @@ def test_process_video_near_duplicate_filter(tmp_path):
 def test_process_video_record_fields(tmp_path):
     frames = _make_frames(1)
     with patch("ris_edge.extract_crops.sample_video_frames", return_value=iter(frames)):
-        records = process_video(
+        records, _ = process_video(
             video_path=Path("pilot_T1_clean_1.mp4"),
             zone=_ZONE,
             out_dir=tmp_path,
@@ -292,7 +300,7 @@ def test_process_video_no_detector_skips_people_check(tmp_path):
     """When detector is None, people check is skipped regardless of keep_people."""
     frames = _make_frames(3)
     with patch("ris_edge.extract_crops.sample_video_frames", return_value=iter(frames)):
-        records = process_video(
+        records, stats = process_video(
             video_path=Path("dummy.mp4"),
             zone=_ZONE,
             out_dir=tmp_path,
@@ -303,16 +311,82 @@ def test_process_video_no_detector_skips_people_check(tmp_path):
             keep_people=False,
         )
     assert len(records) == 3
+    assert stats.skipped_people == 0
 
 
 # ---------------------------------------------------------------------------
-# manifest.csv written by the CLI helper (tested via process_video + manual write)
+# _box_overlaps_rect
+# ---------------------------------------------------------------------------
+
+def test_box_fully_inside_rect_overlaps():
+    assert _box_overlaps_rect(np.array([100, 100, 150, 150]), (90, 90, 210, 210)) is True
+
+
+def test_box_fully_outside_rect_no_overlap():
+    assert _box_overlaps_rect(np.array([0, 0, 50, 50]), (90, 90, 210, 210)) is False
+
+
+def test_box_partially_overlaps_left_edge():
+    # box right edge is at 95, inside crop x1=90
+    assert _box_overlaps_rect(np.array([50, 100, 95, 150]), (90, 90, 210, 210)) is True
+
+
+def test_box_just_outside_right_edge():
+    # box left edge exactly at crop x2 — adjacent but not overlapping
+    assert _box_overlaps_rect(np.array([210, 100, 260, 150]), (90, 90, 210, 210)) is False
+
+
+def test_box_just_outside_bottom_edge():
+    assert _box_overlaps_rect(np.array([100, 210, 150, 260]), (90, 90, 210, 210)) is False
+
+
+# ---------------------------------------------------------------------------
+# process_video — feet outside polygon but box overlaps crop rect
+# ---------------------------------------------------------------------------
+
+class _PersonOutsidePolygonDetector:
+    """Stub: person box straddles the crop's left boundary — feet (bottom-centre)
+    are just outside the polygon, but the box overlaps the padded crop rect.
+
+    _POLYGON covers x=150..250, y=100..200.
+    polygon_crop_rect(padding=0.10) on a 100-wide box adds 10 px each side:
+      crop rect = (140, 90, 260, 210).
+    This detector places a person at x=100..155, y=90..160:
+      - foot point: x=(100+155)/2=127.5, y=160  → outside polygon (x<150)
+      - box right edge 155 > crop x1 140          → overlaps crop rect
+    """
+    def detect(self, frame_bgr):
+        return np.array([[100.0, 90.0, 155.0, 160.0]], dtype=np.float32)
+
+
+def test_person_feet_outside_polygon_but_box_overlaps_crop_is_skipped(tmp_path):
+    """Regression: foot point outside polygon must NOT bypass the person filter
+    when the detection box overlaps the crop rectangle."""
+    frames = _make_frames(3)
+    with patch("ris_edge.extract_crops.sample_video_frames", return_value=iter(frames)):
+        records, stats = process_video(
+            video_path=Path("dummy.mp4"),
+            zone=_ZONE,
+            out_dir=tmp_path,
+            meta=_META,
+            every_s=2.0,
+            dup_threshold=0.0,
+            detector=_PersonOutsidePolygonDetector(),
+            keep_people=False,
+        )
+    assert records == [], (
+        "Frame should be skipped: person box overlaps crop rect even though "
+        "feet are outside the polygon"
+    )
+    assert stats.skipped_people == 3
+
+
 # ---------------------------------------------------------------------------
 
 def test_manifest_csv_columns(tmp_path):
     frames = _make_frames(2)
     with patch("ris_edge.extract_crops.sample_video_frames", return_value=iter(frames)):
-        records = process_video(
+        records, _ = process_video(
             video_path=Path("dummy.mp4"),
             zone=_ZONE,
             out_dir=tmp_path,

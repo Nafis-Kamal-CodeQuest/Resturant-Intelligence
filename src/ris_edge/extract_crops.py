@@ -23,7 +23,9 @@ Crop
 
 Person filtering
 ----------------
-    Frames with any detected person in the zone are skipped by default.
+    Frames are skipped if any detected person box overlaps the padded crop
+    rectangle (not just foot points inside the polygon).  This catches people
+    whose feet are outside the polygon but whose body is over the table area.
     Pass --keep-people to disable.  PersonDetector is injectable so tests
     never load the model.
 
@@ -49,6 +51,7 @@ from __future__ import annotations
 import argparse
 import csv
 import logging
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -165,16 +168,26 @@ class _DetectorProtocol:
     def detect(self, frame_bgr: np.ndarray) -> np.ndarray: ...  # pragma: no cover
 
 
-def _any_person_in_zone(
+def _box_overlaps_rect(
+    box: np.ndarray,
+    crop_rect: tuple[int, int, int, int],
+) -> bool:
+    """True if detection box [x1,y1,x2,y2,...] overlaps the crop rectangle."""
+    bx1, by1, bx2, by2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+    rx1, ry1, rx2, ry2 = crop_rect
+    return bx1 < rx2 and bx2 > rx1 and by1 < ry2 and by2 > ry1
+
+
+def _any_person_overlaps_crop(
     detector: _DetectorProtocol,
     frame_bgr: np.ndarray,
-    zone: TableZone,
+    crop_rect: tuple[int, int, int, int],
 ) -> bool:
+    """True if any detected person box overlaps the padded crop rectangle."""
     boxes = detector.detect(frame_bgr)
     if len(boxes) == 0:
         return False
-    foot_pts = [((float(b[0]) + float(b[2])) / 2, float(b[3])) for b in boxes]
-    return zone.count_inside(foot_pts) > 0
+    return any(_box_overlaps_rect(b, crop_rect) for b in boxes)
 
 
 # ---------------------------------------------------------------------------
@@ -191,6 +204,13 @@ class CropRecord:
     time_s: float
 
 
+@dataclass
+class ProcessStats:
+    kept: int = 0
+    skipped_people: int = 0
+    skipped_dup: int = 0
+
+
 def process_video(
     video_path: Path,
     zone: TableZone,
@@ -201,12 +221,13 @@ def process_video(
     detector: _DetectorProtocol | None,
     keep_people: bool,
     padding: float = 0.10,
-) -> list[CropRecord]:
-    """Sample one video, skip people/duplicates, save crops, return records."""
+) -> tuple[list[CropRecord], ProcessStats]:
+    """Sample one video, skip people/duplicates, save crops, return (records, stats)."""
     dest = out_dir / meta.session / meta.label
     dest.mkdir(parents=True, exist_ok=True)
 
     records: list[CropRecord] = []
+    stats = ProcessStats()
     last_kept: np.ndarray | None = None
 
     for time_s, frame in sample_video_frames(video_path, every_s):
@@ -217,15 +238,17 @@ def process_video(
             log.warning("Empty crop at %.1fs in %s — skipping", time_s, video_path.name)
             continue
 
-        # Person filter
+        # Person filter — skip if any box overlaps the padded crop rectangle
         if not keep_people and detector is not None:
-            if _any_person_in_zone(detector, frame, zone):
-                log.debug("Person in zone at %.1fs — skipping", time_s)
+            if _any_person_overlaps_crop(detector, frame, (x1, y1, x2, y2)):
+                log.debug("Person overlaps crop at %.1fs — skipping", time_s)
+                stats.skipped_people += 1
                 continue
 
         # Near-duplicate filter
         if is_near_duplicate(crop, last_kept, dup_threshold):
             log.debug("Near-duplicate at %.1fs — skipping", time_s)
+            stats.skipped_dup += 1
             continue
 
         # Save
@@ -233,6 +256,7 @@ def process_video(
         fpath = dest / fname
         cv2.imwrite(str(fpath), crop, [cv2.IMWRITE_JPEG_QUALITY, 95])
         last_kept = crop
+        stats.kept += 1
 
         rel = str(fpath.relative_to(out_dir))
         records.append(CropRecord(
@@ -244,7 +268,71 @@ def process_video(
             time_s=time_s,
         ))
 
-    return records
+    return records, stats
+
+
+# ---------------------------------------------------------------------------
+# Contact sheet
+# ---------------------------------------------------------------------------
+
+def make_contact_sheet(
+    image_paths: list[Path],
+    out_path: Path,
+    max_crops: int = 30,
+    tile_w: int = 240,
+    tile_h: int = 180,
+    cols: int | None = None,
+    border: int = 4,
+    bg: tuple[int, int, int] = (30, 30, 30),
+    jpeg_quality: int = 90,
+) -> Path:
+    """Arrange up to max_crops images in a grid and save to out_path.
+
+    Each tile is resized to tile_w × tile_h.  A filename label (stem only,
+    truncated to 22 chars) is burned into the bottom of each tile.
+    Returns out_path.
+    """
+    paths = image_paths[:max_crops]
+    if not paths:
+        raise ValueError("No images to arrange in contact sheet.")
+
+    n = len(paths)
+    if cols is None:
+        cols = math.ceil(math.sqrt(n))
+    rows = math.ceil(n / cols)
+
+    cell_w = tile_w + border
+    cell_h = tile_h + border + 16   # 16 px for the label strip
+    sheet_w = cols * cell_w + border
+    sheet_h = rows * cell_h + border
+
+    sheet = np.full((sheet_h, sheet_w, 3), bg, dtype=np.uint8)
+
+    for idx, path in enumerate(paths):
+        img = cv2.imread(str(path))
+        if img is None:
+            log.warning("Could not read %s for contact sheet — using blank tile", path)
+            img = np.zeros((tile_h, tile_w, 3), dtype=np.uint8)
+        img = cv2.resize(img, (tile_w, tile_h), interpolation=cv2.INTER_AREA)
+
+        row, col = divmod(idx, cols)
+        x = border + col * cell_w
+        y = border + row * cell_h
+
+        sheet[y:y + tile_h, x:x + tile_w] = img
+
+        # Label: table + time from filename stem, e.g. "sample_T1_14.0s"
+        label = path.stem[-22:] if len(path.stem) > 22 else path.stem
+        cv2.putText(
+            sheet, label,
+            (x, y + tile_h + 12),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.32, (200, 200, 200), 1, cv2.LINE_AA,
+        )
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(out_path), sheet, [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality])
+    log.info("Contact sheet (%dx%d, %d tiles) -> %s", sheet_w, sheet_h, n, out_path)
+    return out_path
 
 
 # ---------------------------------------------------------------------------
@@ -271,6 +359,8 @@ def main() -> None:
                    help="override the label for all videos (useful with sample.mp4)")
     p.add_argument("--padding", type=float, default=0.10,
                    help="fractional padding around the polygon bounding box (default 0.10)")
+    p.add_argument("--contact-sheet", default=None, metavar="PATH",
+                   help="save a contact sheet of up to 30 crops to this path (e.g. data/out/contact.jpg)")
     args = p.parse_args()
 
     raw_dir = Path(args.raw_dir)
@@ -291,6 +381,8 @@ def main() -> None:
 
     all_records: list[CropRecord] = []
     counts: dict[str, dict[str, int]] = {}  # session -> label -> count
+    total_skipped_people = 0
+    total_skipped_dup = 0
 
     for video_path in videos:
         try:
@@ -317,7 +409,7 @@ def main() -> None:
 
         log.info("Processing %s  session=%s table=%s label=%s",
                  video_path.name, meta.session, meta.table, meta.label)
-        records = process_video(
+        records, stats = process_video(
             video_path=video_path,
             zone=zone_map[meta.table],
             out_dir=out_dir,
@@ -328,11 +420,15 @@ def main() -> None:
             keep_people=args.keep_people,
             padding=args.padding,
         )
+        log.info("  kept=%d  skipped_people=%d  skipped_dup=%d",
+                 stats.kept, stats.skipped_people, stats.skipped_dup)
         all_records.extend(records)
         counts.setdefault(meta.session, {})
         counts[meta.session][meta.label] = (
             counts[meta.session].get(meta.label, 0) + len(records)
         )
+        total_skipped_people += stats.skipped_people
+        total_skipped_dup += stats.skipped_dup
 
     # Write manifest
     manifest_path = out_dir / "manifest.csv"
@@ -352,12 +448,18 @@ def main() -> None:
             })
 
     # Summary
-    print(f"\n{len(all_records)} crops written to {out_dir}")
+    print(f"\n{len(all_records)} crops kept  |  {total_skipped_people} skipped (people)  |  {total_skipped_dup} skipped (near-dup)")
     print(f"Manifest: {manifest_path}")
     for session, labels in sorted(counts.items()):
         total = sum(labels.values())
         breakdown = "  ".join(f"{lbl}={n}" for lbl, n in sorted(labels.items()))
         print(f"  {session}: {total} ({breakdown})")
+
+    if args.contact_sheet and all_records:
+        sheet_path = Path(args.contact_sheet)
+        crop_paths = [out_dir / r.path for r in all_records]
+        make_contact_sheet(crop_paths, sheet_path)
+        print(f"Contact sheet: {sheet_path}")
 
 
 if __name__ == "__main__":

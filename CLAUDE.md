@@ -2,7 +2,7 @@
 
 Working reference for anyone (human or AI assistant) picking up this project. Read this first, then the SRS (`Software Requirements Specification: Restaurant Intelligence System (B2B)`, v0.1 draft, Nov 19 2026) before designing anything.
 
-Last updated: Dec 11, 2026. Phase 2 step 1 complete. Cleaning state machine, crop extractor. 77 tests passing.
+Last updated: Dec 11, 2026. Phase 2 step 1 complete. Cleaning state machine, crop extractor, person filter fix. 107 tests passing.
 
 ---
 
@@ -69,6 +69,15 @@ python -m ris_edge.run_video data/sample.mp4 --sample-fps 3 --track   # same, co
 python -m ris_edge.run_video data/sample.mp4 --cleaning   # enable cleaning pending-verdict path
 python -m ris_edge.smoke_track data/sample.mp4 3          # tracker smoke test: prints each new track id
 python -m ris_edge.run_video data/sample.mp4 --sample-fps 3 --reverse --leave-s 5   # leave-path test
+
+# Crop extractor — one-time setup, then run per session:
+#   mkdir data\raw, data\zones_dir; copy zones.json -> data\zones_dir\<session>.json
+#   name videos data\raw\<session>_<table>_<state>_<n>.mp4  (state = clean|notclean)
+#   OR use --label to override state (for sample.mp4 without renaming):
+foreach ($t in @("T1","T2","T3","T4","T5","T6")) { Copy-Item data\sample.mp4 "data\raw\sample_${t}_clean_1.mp4" }
+Copy-Item data\zones.json data\zones_dir\sample.json
+python -m ris_edge.extract_crops data\raw --zones-dir data\zones_dir --out data\cleaning --every-s 2 --label clean
+python -m ris_edge.extract_crops data\raw --zones-dir data\zones_dir --out data\cleaning --every-s 2 --label clean --contact-sheet data\out\contact.jpg
 ```
 
 `draw_zones` keys: left-click adds a point, **Enter** (or `n`) closes a table, `u` undoes a point, `s` saves (and closes an unfinished polygon), `q`/Esc quits.
@@ -196,12 +205,38 @@ Verified live-stream behaviors (Nov 29 2026, all PASS via `scripts/rtsp_reconnec
 ### Tracker (`tracking.py`, `smoke_track.py`)
 `PersonTracker.update(boxes)` wraps `ByteTrackTracker` from `trackers` and returns `[(track_id, foot_point)]`. The assumed API held on this setup: `tracker.update(sv.Detections)` returns detections with `tracker_id`. `run_video --track` counts tracked people instead of raw detections. Smoke test at 3 samples/s on the 50 s clip: 14 unique ids; times and positions of new ids fit roughly 8 to 10 real people (diners plus staff), so about 3 to 4 spurious ids from brief occlusions. No id switch affected an event.
 
+### Crop extractor (`extract_crops.py`)
+Extracts labelled JPEG crops for classifier training. Pure-logic functions (`parse_video_name`, `polygon_crop_rect`, `is_near_duplicate`, `_box_overlaps_rect`) are tested without the model. `process_video` returns `(list[CropRecord], ProcessStats)` with per-video kept/skipped counts. `make_contact_sheet` arranges up to 30 crops in a grid (OpenCV only, no new libraries).
+
+**Person filter:** skips a frame if any detected box overlaps the padded crop rectangle (AABB test), not just foot-points inside the polygon. This correctly catches people sitting at or leaning over the table whose feet may be outside the polygon boundary.
+
+**Near-duplicate filter:** skips a crop if its mean absolute pixel difference from the last kept crop of the same video is below `--dup-threshold` (default 4.0). Set to 0 to disable. A fully static clip at `--every-s 2` with the default threshold yields exactly 1 crop per table (only the first frame passes; all subsequent identical frames are skipped).
+
+**Real run on `data/sample.mp4`** (Dec 13 2026): 43.4 s clip, 6 tables, `--every-s 2`, `--label clean`. Results across 6 tables (132 total candidate frames):
+
+| Table | Kept | Skipped (people) | Skipped (near-dup) |
+|---|---|---|---|
+| T1 | 2 | 14 | 6 |
+| T2 | 3 | 14 | 5 |
+| T3 | 1 | 18 | 3 |
+| T4 | 2 | 16 | 4 |
+| T5 | 3 | 11 | 8 |
+| T6 | 2 | 13 | 7 |
+| **Total** | **13** | **86** | **33** |
+
+T3 kept only 1 crop because people are present for most of the clip. Contact sheet saved to `data/out/contact.jpg`.
+
+**Crop quality note:** the crop rect is the padded bounding box of the zone polygon, not the polygon itself. Corner tables (T6 especially) pick up wall/floor background in some tiles because the rectangle encloses the full polygon extent. This is acceptable for a classifier trained on the same zones; consider tighter masking if background leakage degrades accuracy.
+
 ---
 
 ## 6. Test and validation status
 
 ### Automated tests
-- **74 tests passing** (Dec 11 2026): Phase 2 step 1. Added 29 state machine tests (cleaning pending sub-state, confirm_cleaned, set_state, re-seating from needs_cleaning, wall-clock independence on the clean path, alternating-observation never-resolves, double-vacate `vacated_at` uses second vacate, StateConfig defaults) and 8 pipeline tests (wants_observations, clean_observations routing, ignored when not pending, missing key as None, timeout path). Existing Phase 1 tests updated for new payload fields (`present_since`, `absent_since`, `source`) and the A1 decision that `cleaning_enabled=False` now goes to NEEDS_CLEANING (not VACANT) on vacate.
+- **107 tests passing** (Dec 11 2026): Phase 2 step 1 + crop extractor + person filter fix.
+  - 77 after Phase 2 step 1 (state machine, pipeline): added 29 state machine tests (cleaning pending sub-state, confirm_cleaned, set_state, re-seating from needs_cleaning, wall-clock independence on the clean path, alternating-observation never-resolves, double-vacate `vacated_at` uses second vacate, StateConfig defaults) and 8 pipeline tests (wants_observations, clean_observations routing, ignored when not pending, missing key as None, timeout path). Existing Phase 1 tests updated for new payload fields (`present_since`, `absent_since`, `source`) and the A1 decision that `cleaning_enabled=False` now goes to NEEDS_CLEANING (not VACANT) on vacate.
+  - +24 for `test_extract_crops.py` (parse_video_name, polygon_crop_rect, is_near_duplicate, process_video integration with injected stubs).
+  - +6 for person filter fix: 5 `_box_overlaps_rect` unit tests + 1 regression (feet outside polygon but box overlaps crop rect → frame skipped).
 - Previous count: 42 (Dec 1 2026).
 
 ### First end-to-end run on real footage

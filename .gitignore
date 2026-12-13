@@ -10,3 +10,6 @@ dist/
 build/
 auto.crt
 auto.key
+data/raw/
+data/cleaning/
+data/zones_dir/

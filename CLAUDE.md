@@ -2,7 +2,7 @@
 
 Working reference for anyone (human or AI assistant) picking up this project. Read this first, then the SRS (`Software Requirements Specification: Restaurant Intelligence System (B2B)`, v0.1 draft, Nov 19 2026) before designing anything.
 
-Last updated: Dec 11, 2026. Phase 2 step 1 complete. Cleaning state machine, crop extractor, person filter fix. 107 tests passing.
+Last updated: Dec 13, 2026. Phase 2 step 3 complete. Cleaning classifier training pipeline. 131 tests passing.
 
 ---
 
@@ -140,6 +140,8 @@ ris/
     smoke_detect.py         # manual script: run detector on a video, save annotated frame
     smoke_track.py          # manual script: run detector + tracker, print each new track id with its table
     extract_crops.py        # CLI: extract labelled table crops from training videos -> data/cleaning/
+    train_cleaning.py       # CLI: session-split -> MobileNetV3-Small features -> LogisticRegression -> metrics.json + model
+    cleaning_classifier.py  # CleaningClassifier (joblib model + injectable backbone); StubCleaningClassifier for tests/pipeline
   tests/
     test_state_machine.py
     test_zones.py
@@ -148,6 +150,7 @@ ris/
     test_detector.py
     test_pipeline.py
     test_extract_crops.py
+    test_train_cleaning.py
   data/
     sample.mp4              # local test video (not committed; see section 8)
     zones.json              # 6 table polygons (T1-T6) drawn on sample.mp4
@@ -228,15 +231,50 @@ T3 kept only 1 crop because people are present for most of the clip. Contact she
 
 **Crop quality note:** the crop rect is the padded bounding box of the zone polygon, not the polygon itself. Corner tables (T6 especially) pick up wall/floor background in some tiles because the rectangle encloses the full polygon extent. This is acceptable for a classifier trained on the same zones; consider tighter masking if background leakage degrades accuracy.
 
+### Labeling rule (cleaning classifier)
+
+| Label | What it covers |
+|---|---|
+| `clean` | Bare table surface **or** the restaurant's normal pre-service setup: unused plates, glasses, cutlery, napkins, menus, condiment holders. The table looks ready for the next guest. |
+| `notclean` | Any post-use mess: leftover food or drink, crumbs, spills, used napkins, wrappers, trash, or moved/stacked items that signal the table was recently used. |
+| *(skip)* | Ambiguous frames — partial views, heavy shadow, motion blur, or cases where you genuinely cannot tell — are **not labeled**. Do not force a label; skip the crop. |
+
+The boundary is staff intent: a table that a staff member would clean before seating the next guest is `notclean`; one they would seat a guest at immediately is `clean`. When in doubt, skip.
+
+---
+
+### Cleaning classifier (`train_cleaning.py`, `cleaning_classifier.py`)
+
+**Training pipeline** (`train_cleaning.py`):
+- `load_manifest(csv_path)` — reads `manifest.csv`, skips rows with unrecognised labels.
+- `session_split(rows, holdout_sessions)` — splits by session name; raises `ValueError` if the same image path appears in both train and holdout (path-level leakage check), if no training rows remain, or if no holdout rows are found.
+- `extract_features(paths, batch_size, backbone_fn)` — preprocesses images (resize 224×224, ImageNet normalise, CHW float32) and runs them through the backbone in batches. `backbone_fn` is injectable: pass a stub in tests to avoid loading the model.
+- `train_head(X, y)` — fits `sklearn.Pipeline([StandardScaler, LogisticRegression(balanced, C=1.0, max_iter=1000)])`.
+- `evaluate(clf, X, y, rows, split)` — returns `accuracy`, per-class `precision/recall/f1/support`, `confusion_matrix`, and `per_session_accuracy`.
+- `main(manifest_path, holdout_sessions, out_dir, batch_size, backbone_fn)` — callable and CLI entry point. Saves `cleaning_head.joblib` and `metrics.json` to `out_dir`.
+
+**Backbone:** MobileNetV3-Small (`torchvision`, BSD-3), IMAGENET1K_V1 weights (BSD-3, served from `download.pytorch.org`). Classifier head stripped (`model.classifier = Identity()`); feature dim = 576. Loaded lazily via `_default_backbone_fn()` — never imported in tests.
+
+**Inference** (`cleaning_classifier.py`):
+- `CleaningClassifier(model_path, threshold=0.7, backbone_fn=None)` — loads joblib model, preprocesses a single BGR image, runs backbone, calls `predict_proba`. Returns `(label, confidence)` or `None` if `confidence < threshold` (the `None` feeds directly into the state machine's `clean_observation` parameter).
+- `StubCleaningClassifier(label, confidence, threshold)` — same interface, no model. Use in tests and pipeline smoke runs.
+
+**CLI:**
+```powershell
+python -m ris_edge.train_cleaning data/cleaning/manifest.csv --holdout-sessions s3 --out models/cleaning
+```
+
+**License note:** scikit-learn 1.9.1 (BSD-3), joblib 1.6.0 (BSD-3). Both approved for commercial use.
+
 ---
 
 ## 6. Test and validation status
 
 ### Automated tests
-- **107 tests passing** (Dec 11 2026): Phase 2 step 1 + crop extractor + person filter fix.
-  - 77 after Phase 2 step 1 (state machine, pipeline): added 29 state machine tests (cleaning pending sub-state, confirm_cleaned, set_state, re-seating from needs_cleaning, wall-clock independence on the clean path, alternating-observation never-resolves, double-vacate `vacated_at` uses second vacate, StateConfig defaults) and 8 pipeline tests (wants_observations, clean_observations routing, ignored when not pending, missing key as None, timeout path). Existing Phase 1 tests updated for new payload fields (`present_since`, `absent_since`, `source`) and the A1 decision that `cleaning_enabled=False` now goes to NEEDS_CLEANING (not VACANT) on vacate.
-  - +24 for `test_extract_crops.py` (parse_video_name, polygon_crop_rect, is_near_duplicate, process_video integration with injected stubs).
-  - +6 for person filter fix: 5 `_box_overlaps_rect` unit tests + 1 regression (feet outside polygon but box overlaps crop rect → frame skipped).
+- **131 tests passing** (Dec 13 2026): Phase 2 step 3 — classifier training pipeline.
+  - 107 after Phase 2 step 1 + crop extractor + person filter fix (see below).
+  - +24 for `test_train_cleaning.py`: manifest loading (unknown-label skip), session split (correctness, no overlap, path-level leakage detection, empty-train, missing-holdout), extract_features shape/batching with stub backbone, full `main()` pipeline end-to-end, `metrics.json` shape (all keys), holdout session coverage, `StubCleaningClassifier` (label/confidence/None-below-threshold/boundary/invalid-label), `CleaningClassifier` with injected stub backbone + pre-fit model (returns tuple, None-above-threshold-1.1, deterministic), `_preprocess_single` shape/normalisation.
+  - 107 after Phase 2 step 1 (state machine, pipeline): 77 state machine + pipeline tests; +24 `test_extract_crops.py`; +6 person filter fix.
 - Previous count: 42 (Dec 1 2026).
 
 ### First end-to-end run on real footage
@@ -324,6 +362,8 @@ Phase 1 acceptance (SRS section 10): correct vacant/occupied states on test vide
 | OpenCV bundled FFmpeg (`opencv_videoio_ffmpeg510_64.dll`) | **LGPL-2.1** | **Confirmed Dec 1 2026** from `cv2/LICENSE-3RD-PARTY.txt` in opencv-python 5.1.0.95. FFmpeg 5.1, avcodec 63.1.102. LGPL-2.1 permits closed-source products **provided**: (a) FFmpeg is dynamically linked (the wheel DLL satisfies this), (b) users can relink with a modified FFmpeg. Shipping obligation: include the LGPL notice and make the DLL replaceable. Do **not** statically link OpenCV with FFmpeg in any build. |
 | supervision | MIT (believed) | **Verify** on the repo (package metadata License field is empty) |
 | trackers (ByteTrack) 2.7.0 | Apache 2.0 | Approved (confirmed with `pip show`) |
+| scikit-learn 1.9.1 | BSD-3 | Approved. Used for LogisticRegression head + StandardScaler + metrics. |
+| joblib 1.6.0 | BSD-3 | Approved. Used to serialise the trained classifier pipeline. |
 | pytest | MIT | Dev only |
 | Ultralytics YOLO | AGPL-3.0 | **Excluded** |
 | Roboflow "Dining table clean / not clean" | CC BY 4.0 | OK with attribution; Phase 2 |

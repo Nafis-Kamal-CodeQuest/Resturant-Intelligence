@@ -20,6 +20,9 @@ Zones
 Crop
 ----
     Bounding rectangle of the table polygon + 10 % padding on each side.
+    With --mask-outside (default on): pixels inside the rectangle but outside
+    the polygon are filled with mid-gray (128) so the classifier sees only the
+    table surface.
 
 Person filtering
 ----------------
@@ -33,6 +36,8 @@ Near-duplicate filtering
 ------------------------
     A frame is skipped if its mean absolute pixel difference from the last
     kept frame (for the same video) is below --dup-threshold (default 4.0).
+    The mask is applied before the dup-check, so masking is part of the
+    similarity hash.
 
 Output
 ------
@@ -53,7 +58,7 @@ import csv
 import logging
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator
 
@@ -120,6 +125,29 @@ def polygon_crop_rect(
     x2 = min(frame_w, int(bx2 + pw + 0.5))
     y2 = min(frame_h, int(by2 + ph + 0.5))
     return x1, y1, x2, y2
+
+
+def mask_outside_polygon(
+    crop: np.ndarray,
+    polygon: list[tuple[float, float]],
+    crop_x1: int,
+    crop_y1: int,
+    fill: int = 128,
+) -> np.ndarray:
+    """Return a copy of crop with pixels outside the polygon set to fill (mid-gray).
+
+    polygon coords are in full-frame space; crop_x1/y1 are the top-left corner
+    of the crop within the frame, used to translate them to crop-local space.
+    """
+    out = crop.copy()
+    local_pts = np.array(
+        [(x - crop_x1, y - crop_y1) for x, y in polygon],
+        dtype=np.int32,
+    )
+    mask = np.zeros(crop.shape[:2], dtype=np.uint8)
+    cv2.fillPoly(mask, [local_pts], 255)
+    out[mask == 0] = fill
+    return out
 
 
 def is_near_duplicate(
@@ -209,6 +237,8 @@ class ProcessStats:
     kept: int = 0
     skipped_people: int = 0
     skipped_dup: int = 0
+    crop_sizes: list = field(default_factory=list)   # list of (h, w) for kept crops
+    source_frame_size: tuple[int, int] | None = None  # (h, w) of first seen frame
 
 
 def process_video(
@@ -221,6 +251,7 @@ def process_video(
     detector: _DetectorProtocol | None,
     keep_people: bool,
     padding: float = 0.10,
+    mask_outside: bool = True,
 ) -> tuple[list[CropRecord], ProcessStats]:
     """Sample one video, skip people/duplicates, save crops, return (records, stats)."""
     dest = out_dir / meta.session / meta.label
@@ -232,6 +263,9 @@ def process_video(
 
     for time_s, frame in sample_video_frames(video_path, every_s):
         h, w = frame.shape[:2]
+        if stats.source_frame_size is None:
+            stats.source_frame_size = (h, w)
+
         x1, y1, x2, y2 = polygon_crop_rect(zone.polygon, w, h, padding)
         crop = frame[y1:y2, x1:x2]
         if crop.size == 0:
@@ -245,6 +279,10 @@ def process_video(
                 stats.skipped_people += 1
                 continue
 
+        # Apply polygon mask before dup-check so the mask is part of the similarity hash
+        if mask_outside:
+            crop = mask_outside_polygon(crop, zone.polygon, x1, y1)
+
         # Near-duplicate filter
         if is_near_duplicate(crop, last_kept, dup_threshold):
             log.debug("Near-duplicate at %.1fs — skipping", time_s)
@@ -257,6 +295,7 @@ def process_video(
         cv2.imwrite(str(fpath), crop, [cv2.IMWRITE_JPEG_QUALITY, 95])
         last_kept = crop
         stats.kept += 1
+        stats.crop_sizes.append((crop.shape[0], crop.shape[1]))
 
         rel = str(fpath.relative_to(out_dir))
         records.append(CropRecord(
@@ -286,12 +325,7 @@ def make_contact_sheet(
     bg: tuple[int, int, int] = (30, 30, 30),
     jpeg_quality: int = 90,
 ) -> Path:
-    """Arrange up to max_crops images in a grid and save to out_path.
-
-    Each tile is resized to tile_w × tile_h.  A filename label (stem only,
-    truncated to 22 chars) is burned into the bottom of each tile.
-    Returns out_path.
-    """
+    """Arrange up to max_crops images in a grid and save to out_path."""
     paths = image_paths[:max_crops]
     if not paths:
         raise ValueError("No images to arrange in contact sheet.")
@@ -320,8 +354,6 @@ def make_contact_sheet(
         y = border + row * cell_h
 
         sheet[y:y + tile_h, x:x + tile_w] = img
-
-        # Label: table + time from filename stem, e.g. "sample_T1_14.0s"
         label = path.stem[-22:] if len(path.stem) > 22 else path.stem
         cv2.putText(
             sheet, label,
@@ -359,8 +391,12 @@ def main() -> None:
                    help="override the label for all videos (useful with sample.mp4)")
     p.add_argument("--padding", type=float, default=0.10,
                    help="fractional padding around the polygon bounding box (default 0.10)")
+    p.add_argument("--mask-outside", dest="mask_outside", action="store_true", default=True,
+                   help="fill pixels outside the table polygon with mid-gray (default: on)")
+    p.add_argument("--no-mask-outside", dest="mask_outside", action="store_false",
+                   help="disable polygon masking (save raw crop rectangle)")
     p.add_argument("--contact-sheet", default=None, metavar="PATH",
-                   help="save a contact sheet of up to 30 crops to this path (e.g. data/out/contact.jpg)")
+                   help="save a contact sheet of up to 30 crops to this path")
     args = p.parse_args()
 
     raw_dir = Path(args.raw_dir)
@@ -373,16 +409,17 @@ def main() -> None:
         log.warning("No .mp4 files found in %s", raw_dir)
         return
 
-    # Load detector once (lazy import keeps tests fast)
     detector: _DetectorProtocol | None = None
     if not args.keep_people:
         from .detector import PersonDetector
         detector = PersonDetector()
 
     all_records: list[CropRecord] = []
-    counts: dict[str, dict[str, int]] = {}  # session -> label -> count
+    counts: dict[str, dict[str, int]] = {}
     total_skipped_people = 0
     total_skipped_dup = 0
+    all_crop_sizes: list[tuple[int, int]] = []
+    first_frame_size: tuple[int, int] | None = None
 
     for video_path in videos:
         try:
@@ -419,10 +456,14 @@ def main() -> None:
             detector=detector,
             keep_people=args.keep_people,
             padding=args.padding,
+            mask_outside=args.mask_outside,
         )
         log.info("  kept=%d  skipped_people=%d  skipped_dup=%d",
                  stats.kept, stats.skipped_people, stats.skipped_dup)
         all_records.extend(records)
+        all_crop_sizes.extend(stats.crop_sizes)
+        if first_frame_size is None:
+            first_frame_size = stats.source_frame_size
         counts.setdefault(meta.session, {})
         counts[meta.session][meta.label] = (
             counts[meta.session].get(meta.label, 0) + len(records)
@@ -448,12 +489,23 @@ def main() -> None:
             })
 
     # Summary
-    print(f"\n{len(all_records)} crops kept  |  {total_skipped_people} skipped (people)  |  {total_skipped_dup} skipped (near-dup)")
+    print(f"\n{len(all_records)} crops kept"
+          f"  |  {total_skipped_people} skipped (people)"
+          f"  |  {total_skipped_dup} skipped (near-dup)")
     print(f"Manifest: {manifest_path}")
     for session, labels in sorted(counts.items()):
         total = sum(labels.values())
         breakdown = "  ".join(f"{lbl}={n}" for lbl, n in sorted(labels.items()))
         print(f"  {session}: {total} ({breakdown})")
+
+    # Crop size report (task B2)
+    if all_crop_sizes:
+        areas = sorted(h * w for h, w in all_crop_sizes)
+        n = len(areas)
+        median_area = areas[n // 2] if n % 2 else (areas[n // 2 - 1] + areas[n // 2]) // 2
+        fh, fw = first_frame_size if first_frame_size else (0, 0)
+        print(f"\nCrop sizes (px²): min={areas[0]}  median={median_area}  max={areas[-1]}"
+              f"  |  source frame: {fw}×{fh}")
 
     if args.contact_sheet and all_records:
         sheet_path = Path(args.contact_sheet)

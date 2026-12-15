@@ -2,7 +2,7 @@
 
 Working reference for anyone (human or AI assistant) picking up this project. Read this first, then the SRS (`Software Requirements Specification: Restaurant Intelligence System (B2B)`, v0.1 draft, Nov 19 2026) before designing anything.
 
-Last updated: Dec 13, 2026. Phase 2 step 3 complete. Cleaning classifier training pipeline. 131 tests passing.
+Last updated: Dec 13, 2026. Phase 2 steps 3–4 complete. Classifier wired into run_video, mask-outside crop extractor. 150 tests passing.
 
 ---
 
@@ -256,8 +256,10 @@ The boundary is staff intent: a table that a staff member would clean before sea
 **Backbone:** MobileNetV3-Small (`torchvision`, BSD-3), IMAGENET1K_V1 weights (BSD-3, served from `download.pytorch.org`). Classifier head stripped (`model.classifier = Identity()`); feature dim = 576. Loaded lazily via `_default_backbone_fn()` — never imported in tests.
 
 **Inference** (`cleaning_classifier.py`):
-- `CleaningClassifier(model_path, threshold=0.7, backbone_fn=None)` — loads joblib model, preprocesses a single BGR image, runs backbone, calls `predict_proba`. Returns `(label, confidence)` or `None` if `confidence < threshold` (the `None` feeds directly into the state machine's `clean_observation` parameter).
+- `CleaningClassifier(model_path, threshold=0.7, backbone_fn=None)` — loads joblib model, preprocesses a single BGR image via `preprocess_single` (the same function used during training), runs backbone, calls `predict_proba`. Returns `(label, confidence)` or `None` if `confidence < threshold` (the `None` feeds directly into the state machine's `clean_observation` parameter).
 - `StubCleaningClassifier(label, confidence, threshold)` — same interface, no model. Use in tests and pipeline smoke runs.
+- **Default threshold = 0.7** — chosen arbitrarily as a starting point. There is no empirical basis for this value yet. Tune it from the precision-recall curve on real held-out footage once labelled data is available. A lower threshold accepts more borderline verdicts (fewer `None` → less timeout-forced NEEDS_CLEANING); a higher threshold rejects more (more `None` → more timeouts).
+- `preprocess_single` is the **canonical preprocessing function** in `train_cleaning.py`. Both `_preprocess_images` (training) and `CleaningClassifier.predict` (inference) delegate to it. Any change to resize, channel order, or normalisation constants must happen in exactly one place.
 
 **CLI:**
 ```powershell
@@ -271,9 +273,12 @@ python -m ris_edge.train_cleaning data/cleaning/manifest.csv --holdout-sessions 
 ## 6. Test and validation status
 
 ### Automated tests
-- **131 tests passing** (Dec 13 2026): Phase 2 step 3 — classifier training pipeline.
-  - 107 after Phase 2 step 1 + crop extractor + person filter fix (see below).
-  - +24 for `test_train_cleaning.py`: manifest loading (unknown-label skip), session split (correctness, no overlap, path-level leakage detection, empty-train, missing-holdout), extract_features shape/batching with stub backbone, full `main()` pipeline end-to-end, `metrics.json` shape (all keys), holdout session coverage, `StubCleaningClassifier` (label/confidence/None-below-threshold/boundary/invalid-label), `CleaningClassifier` with injected stub backbone + pre-fit model (returns tuple, None-above-threshold-1.1, deterministic), `_preprocess_single` shape/normalisation.
+- **150 tests passing** (Dec 13 2026): Phase 2 steps 3–4.
+  - +1 for unified preprocessing (`test_train_and_inference_preprocessing_identical`).
+  - +6 for `mask_outside_polygon` (inside unchanged, corner→gray, no-modify-input, custom-fill, process_video mask applied/not-applied).
+  - +13 for `test_run_video_cleaning.py`: rows 7/8/9 of the transition table via `StubCleaningClassifier` through `TablePipeline` (clean streak→vacant, not-clean streak→needs_cleaning, timeout→needs_cleaning, payload checks, wants_observation cleared, observations ignored when not pending).
+  - 131 after Phase 2 step 3 (classifier training pipeline): +24 `test_train_cleaning.py`.
+  - 107 after Phase 2 step 1 + crop extractor + person filter fix.
   - 107 after Phase 2 step 1 (state machine, pipeline): 77 state machine + pipeline tests; +24 `test_extract_crops.py`; +6 person filter fix.
 - Previous count: 42 (Dec 1 2026).
 
@@ -357,7 +362,8 @@ Phase 1 acceptance (SRS section 10): correct vacant/occupied states on test vide
 | Item | License | Status |
 |---|---|---|
 | RF-DETR Nano to Large (code + weights) | Apache 2.0 | Approved. XL/2XL: do not use without checking |
-| PyTorch / torchvision | BSD-3 | Approved |
+| PyTorch / torchvision (code) | BSD-3 | Approved |
+| MobileNetV3-Small weights (`IMAGENET1K_V1`) | **UNVERIFIED** | Weights file: `mobilenet_v3_small-047dcff4.pth` from `download.pytorch.org`. The torchvision source tree and README say BSD-3 for code; no separate licence file accompanies the weights download and no model card with an explicit weights-only licence statement was found. **Verify before shipping to customers.** Check `torchvision/models/_api.py` and the accompanying model card page, or email pytorch-license@meta.com. |
 | OpenCV | Apache 2.0 | Approved; bundled FFmpeg (see below) is LGPL-2.1 — shipping requires dynamic linking, which the wheel already provides. Do not statically link. |
 | OpenCV bundled FFmpeg (`opencv_videoio_ffmpeg510_64.dll`) | **LGPL-2.1** | **Confirmed Dec 1 2026** from `cv2/LICENSE-3RD-PARTY.txt` in opencv-python 5.1.0.95. FFmpeg 5.1, avcodec 63.1.102. LGPL-2.1 permits closed-source products **provided**: (a) FFmpeg is dynamically linked (the wheel DLL satisfies this), (b) users can relink with a modified FFmpeg. Shipping obligation: include the LGPL notice and make the DLL replaceable. Do **not** statically link OpenCV with FFmpeg in any build. |
 | supervision | MIT (believed) | **Verify** on the repo (package metadata License field is empty) |

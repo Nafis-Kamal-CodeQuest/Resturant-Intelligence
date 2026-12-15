@@ -17,17 +17,12 @@ from typing import Callable
 import cv2
 import numpy as np
 
-from .train_cleaning import FEATURE_DIM, IMG_SIZE, LABEL_NAMES
+from .train_cleaning import FEATURE_DIM, IMG_SIZE, LABEL_NAMES, preprocess_single
 
 
 def _preprocess_single(image_bgr: np.ndarray) -> np.ndarray:
-    """BGR image -> (1, 3, 224, 224) float32 batch ready for the backbone."""
-    mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-    std  = np.array([0.229, 0.224, 0.225], dtype=np.float32)
-    img = cv2.resize(image_bgr, IMG_SIZE, interpolation=cv2.INTER_AREA)
-    img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-    img = (img - mean) / std          # (H, W, 3)
-    return img.transpose(2, 0, 1)[np.newaxis]   # (1, 3, H, W)
+    """Alias kept for backward-compat with existing tests that import this name."""
+    return preprocess_single(image_bgr)
 
 
 class CleaningClassifier:
@@ -71,7 +66,7 @@ class CleaningClassifier:
         (label, confidence)  if confidence >= threshold
         None                 if no confident verdict (pass to state machine as None)
         """
-        batch = _preprocess_single(image_bgr)              # (1, 3, 224, 224)
+        batch = preprocess_single(image_bgr)              # (1, 3, 224, 224)
         feats = self._get_backbone()(batch)                 # (1, D)
         d = min(feats.shape[1], FEATURE_DIM)
         feat_vec = np.zeros((1, FEATURE_DIM), dtype=np.float32)

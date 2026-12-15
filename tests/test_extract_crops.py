@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+import cv2
 
 from ris_edge.extract_crops import (
     CropRecord,
@@ -379,6 +380,93 @@ def test_person_feet_outside_polygon_but_box_overlaps_crop_is_skipped(tmp_path):
         "feet are outside the polygon"
     )
     assert stats.skipped_people == 3
+
+
+# ---------------------------------------------------------------------------
+# mask_outside_polygon
+# ---------------------------------------------------------------------------
+
+from ris_edge.extract_crops import mask_outside_polygon
+
+
+def test_mask_outside_polygon_inside_pixels_unchanged():
+    """Pixels clearly inside the polygon should not be altered."""
+    crop = np.full((100, 100, 3), 200, dtype=np.uint8)
+    # Polygon in full-frame coords; crop origin is at (10, 10) in the frame.
+    polygon = [(30, 30), (70, 30), (70, 70), (30, 70)]
+    result = mask_outside_polygon(crop, polygon, crop_x1=10, crop_y1=10)
+    # crop-local centre of polygon = (40, 40)
+    assert result[40, 40, 0] == 200
+
+
+def test_mask_outside_polygon_corner_pixels_become_gray():
+    """Corners of a crop that lie outside the polygon should become 128."""
+    crop = np.full((100, 100, 3), 200, dtype=np.uint8)
+    # Diamond: crop_x1=crop_y1=0, so frame and crop coords are the same.
+    polygon = [(50, 0), (100, 50), (50, 100), (0, 50)]
+    result = mask_outside_polygon(crop, polygon, crop_x1=0, crop_y1=0)
+    assert result[0, 0, 0] == 128
+
+
+def test_mask_outside_polygon_does_not_modify_input():
+    crop = np.full((50, 50, 3), 77, dtype=np.uint8)
+    polygon = [(10, 10), (40, 10), (40, 40), (10, 40)]
+    _ = mask_outside_polygon(crop, polygon, crop_x1=0, crop_y1=0)
+    assert crop[0, 0, 0] == 77
+
+
+def test_mask_outside_polygon_custom_fill():
+    crop = np.full((50, 50, 3), 200, dtype=np.uint8)
+    polygon = [(20, 20), (30, 20), (30, 30), (20, 30)]
+    result = mask_outside_polygon(crop, polygon, crop_x1=0, crop_y1=0, fill=0)
+    assert result[0, 0, 0] == 0
+
+
+def test_process_video_mask_outside_applied(tmp_path):
+    """With mask_outside=True the saved crop has mid-gray corners when the
+    polygon does not cover the full bounding rectangle (diamond polygon)."""
+    diamond = [(100, 60), (140, 100), (100, 140), (60, 100)]
+    zone = TableZone("T1", diamond)
+    meta = VideoMeta(session="s", table="T1", label="clean")
+    frame = np.full((200, 200, 3), 200, dtype=np.uint8)
+
+    with patch("ris_edge.extract_crops.sample_video_frames",
+               return_value=iter([(0.0, frame)])):
+        records, _ = process_video(
+            video_path=Path("dummy.mp4"),
+            zone=zone, out_dir=tmp_path, meta=meta,
+            every_s=1.0, dup_threshold=0.0, detector=None,
+            keep_people=False, mask_outside=True,
+        )
+
+    assert len(records) == 1
+    saved = cv2.imread(str(tmp_path / records[0].path))
+    assert saved is not None
+    # Top-left corner of the crop is outside the diamond — must be ~128.
+    # Allow ±10 for JPEG compression artefacts.
+    assert abs(int(saved[0, 0, 0]) - 128) <= 10, \
+        f"Expected ~128 at corner, got {saved[0, 0, 0]}"
+
+
+def test_process_video_no_mask_outside_corner_not_gray(tmp_path):
+    """With mask_outside=False corners stay at their original pixel value."""
+    diamond = [(100, 60), (140, 100), (100, 140), (60, 100)]
+    zone = TableZone("T1", diamond)
+    meta = VideoMeta(session="s", table="T1", label="clean")
+    frame = np.full((200, 200, 3), 200, dtype=np.uint8)
+
+    with patch("ris_edge.extract_crops.sample_video_frames",
+               return_value=iter([(0.0, frame)])):
+        records, _ = process_video(
+            video_path=Path("dummy.mp4"),
+            zone=zone, out_dir=tmp_path, meta=meta,
+            every_s=1.0, dup_threshold=0.0, detector=None,
+            keep_people=False, mask_outside=False,
+        )
+
+    assert len(records) == 1
+    saved = cv2.imread(str(tmp_path / records[0].path))
+    assert abs(int(saved[0, 0, 0]) - 200) <= 10
 
 
 # ---------------------------------------------------------------------------

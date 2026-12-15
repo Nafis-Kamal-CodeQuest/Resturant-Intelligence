@@ -126,22 +126,31 @@ def _default_backbone_fn() -> Callable[[np.ndarray], np.ndarray]:
     return _extract
 
 
-def _preprocess_images(paths: list[Path]) -> np.ndarray:
-    """Load images, resize to 224×224, normalise to ImageNet stats.
+def preprocess_single(image_bgr: np.ndarray) -> np.ndarray:
+    """BGR image (H, W, 3) uint8 -> (1, 3, 224, 224) float32.
 
-    Returns float32 array of shape (N, 3, 224, 224).
+    Canonical preprocessing: resize to IMG_SIZE, BGR→RGB, /255, ImageNet normalise.
+    Used by both training (via _preprocess_images) and inference (CleaningClassifier).
     """
     mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
     std  = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+    img = cv2.resize(image_bgr, IMG_SIZE, interpolation=cv2.INTER_AREA)
+    img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+    img = (img - mean) / std            # (H, W, 3)
+    return img.transpose(2, 0, 1)[np.newaxis]  # (1, 3, H, W)
+
+
+def _preprocess_images(paths: list[Path]) -> np.ndarray:
+    """Load images from disk and preprocess each via preprocess_single.
+
+    Returns float32 array of shape (N, 3, 224, 224).
+    """
     out = np.empty((len(paths), 3, IMG_SIZE[0], IMG_SIZE[1]), dtype=np.float32)
     for i, p in enumerate(paths):
         img = cv2.imread(str(p))
         if img is None:
             raise FileNotFoundError(f"Cannot read image: {p}")
-        img = cv2.resize(img, IMG_SIZE, interpolation=cv2.INTER_AREA)
-        img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-        img = (img - mean) / std          # (H, W, 3)
-        out[i] = img.transpose(2, 0, 1)   # (3, H, W)
+        out[i] = preprocess_single(img)[0]
     return out
 
 

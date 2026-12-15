@@ -24,13 +24,14 @@ from ris_edge.train_cleaning import (
     extract_features,
     load_manifest,
     main,
+    preprocess_single,
     session_split,
     train_head,
 )
 from ris_edge.cleaning_classifier import (
     StubCleaningClassifier,
     CleaningClassifier,
-    _preprocess_single,
+    _preprocess_single,   # alias kept for backward-compat; points to preprocess_single
 )
 
 # ---------------------------------------------------------------------------
@@ -411,3 +412,30 @@ def test_preprocess_single_normalised():
     out = _preprocess_single(img)
     assert out.min() > -4.0
     assert out.max() <  4.0
+
+
+def test_train_and_inference_preprocessing_identical():
+    """_preprocess_images (training path) and preprocess_single (inference path)
+    must produce bit-for-bit identical output for the same input image."""
+    from ris_edge.train_cleaning import _preprocess_images, preprocess_single
+
+    img = np.arange(300 * 400 * 3, dtype=np.uint8).reshape(300, 400, 3)
+
+    # training path: via _preprocess_images (loads from disk via cv2.imread,
+    # but we can test the transform by writing to a temp file first)
+    import tempfile, cv2 as _cv2
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
+        tmp = Path(f.name)
+    _cv2.imwrite(str(tmp), img)
+    try:
+        train_out = _preprocess_images([tmp])   # (1, 3, 224, 224)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+    # inference path
+    infer_out = preprocess_single(img)          # (1, 3, 224, 224)
+
+    np.testing.assert_array_equal(
+        train_out, infer_out,
+        err_msg="Training and inference preprocessing must produce identical output",
+    )

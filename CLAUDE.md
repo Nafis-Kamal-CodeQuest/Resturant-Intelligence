@@ -2,7 +2,7 @@
 
 Working reference for anyone (human or AI assistant) picking up this project. Read this first, then the SRS (`Software Requirements Specification: Restaurant Intelligence System (B2B)`, v0.1 draft, Nov 19 2026) before designing anything.
 
-Last updated: Dec 13, 2026. Phase 2 steps 3–4 complete. Classifier wired into run_video, mask-outside crop extractor. 150 tests passing.
+Last updated: Dec 13, 2026. occurred_at schema implemented. 222 tests passing.
 
 ---
 
@@ -180,8 +180,13 @@ Frozen `Event` dataclass (type, table_id, location_id, timestamp, payload, uuid 
 - `set_state(new_state, now)` manual override: any state → given state, emits the normal arrival event with `source="manual"`, clears PENDING.
 - `reset_pending()` clears debounce timers and cancels PENDING (call after a camera outage).
 - `wants_observation` property: `True` only while in PENDING sub-state; used by the pipeline to know when to pass classifier results.
-- Events emitted: `table_seated` (with `people_count`, `present_since`, `source`; adds `from_state="needs_cleaning"` when re-seated from dirty), `table_vacated` (with `occupied_s`, `absent_since`, `source`), `table_needs_cleaning` (with `source`), `table_cleaned` (with `vacated_to_clean_s`, `vacated_at`, `source`).
+- Events emitted: `table_seated` (with `people_count`, `occurred_at`, `source`; adds `from_state="needs_cleaning"` when re-seated from dirty), `table_vacated` (with `occupied_s`, `occurred_at`, `source`), `table_needs_cleaning` (with `occurred_at`, `source`), `table_cleaned` (with `vacated_to_clean_s`, `vacated_at`, `occurred_at`, `source`).
 - Known behavior: `people_count` in `table_seated` is a snapshot at the instant the seat timer completes — it can under-count when diners arrive one at a time.
+
+**Timestamp conventions:**
+- `Event.timestamp` — **confirmation time**: the instant the debounce timer completes and the transition fires (UTC, second precision in `to_dict()`). This is what the SRS event clock records.
+- `payload["occurred_at"]` — **real start time**: when the underlying condition actually began (diner arrived, last person left, table vacated). For manual overrides (`set_state`, `confirm_cleaned`) `occurred_at == timestamp` because the override is instantaneous.
+- `payload["vacated_at"]` on `table_cleaned` only — the moment the table was vacated (identical to the `occurred_at` on the matching `table_vacated`). Kept as a distinct named field because it records a past event, not when cleaning was confirmed.
 
 ### Zones (`zones.py`, `zone_builder.py`, `draw_zones.py`)
 Ray-casting `point_in_polygon` (handles concave shapes), `TableZone.count_inside(points)`, and `load_zones(path)` from JSON with validation (at least 3 points, no duplicate ids). File shape:
@@ -273,13 +278,13 @@ python -m ris_edge.train_cleaning data/cleaning/manifest.csv --holdout-sessions 
 ## 6. Test and validation status
 
 ### Automated tests
-- **150 tests passing** (Dec 13 2026): Phase 2 steps 3–4.
-  - +1 for unified preprocessing (`test_train_and_inference_preprocessing_identical`).
-  - +6 for `mask_outside_polygon` (inside unchanged, corner→gray, no-modify-input, custom-fill, process_video mask applied/not-applied).
-  - +13 for `test_run_video_cleaning.py`: rows 7/8/9 of the transition table via `StubCleaningClassifier` through `TablePipeline` (clean streak→vacant, not-clean streak→needs_cleaning, timeout→needs_cleaning, payload checks, wants_observation cleared, observations ignored when not pending).
-  - 131 after Phase 2 step 3 (classifier training pipeline): +24 `test_train_cleaning.py`.
+- **222 tests passing** (Dec 13 2026): occurred_at schema + four supporting tools (preflight check, footage manifest, license register).
+  - +6 for `occurred_at` schema (`test_table_seated_auto_occurred_at_equals_first_presence`, `test_table_vacated_occurred_at_equals_first_absence`, `test_table_needs_cleaning_has_occurred_at`, `test_table_cleaned_has_occurred_at_equal_to_confirmation`, `test_manual_set_state_occurred_at_equals_now`, `test_manual_paths_source_is_manual`).
+  - +32 for `test_preflight_check.py` (width_verdict, brightness/sharpness warnings, frame metrics, ZoneReport, analyse with injected frames, format_report).
+  - +34 for `test_footage_manifest.py` (scan_clips, build_counts, check_missing_zones, check_session_count, check_single_class_tables, check_holdout_possible, validate end-to-end, format_report).
+  - 150 after Phase 2 steps 3–4 (classifier wired into run_video, mask-outside crop extractor, preprocessing unity test, +13 run_video cleaning rows 7/8/9).
+  - 131 after Phase 2 step 3 (classifier training pipeline, +24 `test_train_cleaning.py`).
   - 107 after Phase 2 step 1 + crop extractor + person filter fix.
-  - 107 after Phase 2 step 1 (state machine, pipeline): 77 state machine + pipeline tests; +24 `test_extract_crops.py`; +6 person filter fix.
 - Previous count: 42 (Dec 1 2026).
 
 ### First end-to-end run on real footage

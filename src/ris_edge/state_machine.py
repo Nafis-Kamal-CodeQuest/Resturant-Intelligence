@@ -31,6 +31,21 @@ class TableStateMachine:
     pending so that the pipeline knows not to count it as free.
 
     Time is always passed in; the machine never reads the clock.
+
+    Timestamp conventions
+    ---------------------
+    Event.timestamp  — confirmation time: the instant the debounce timer completes
+                       and the transition fires.  This is what the SRS event clock
+                       records (always UTC, second precision in to_dict()).
+    payload["occurred_at"] — the real start time: when the underlying condition
+                             actually began (diner arrived, last person left, etc.).
+                             For manual overrides occurred_at == timestamp because
+                             the override is the event itself.
+    payload["vacated_at"]  — on table_cleaned only: the moment the table was vacated
+                             (same value as the occurred_at on the matching
+                             table_vacated).  Kept as a separate named field because
+                             it is semantically distinct from "when cleaning was
+                             confirmed".
     """
 
     def __init__(self, table_id: str, location_id: str, config: StateConfig | None = None):
@@ -106,6 +121,9 @@ class TableStateMachine:
         """
         Manual override to any state.  Emits the normal arrival event for that
         state with source='manual'.  Clears pending sub-state.
+
+        For manual overrides occurred_at == now == timestamp because the override
+        is instantaneous — there is no prior real-world start time to record.
         """
         self._pending = False
         self._pending_since = None
@@ -117,12 +135,15 @@ class TableStateMachine:
             self._set_state(TableState.OCCUPIED, now)
             events.append(self._event("table_seated", now, {
                 "people_count": 0,
-                "present_since": now.isoformat(),
+                "occurred_at": now.isoformat(),
                 "source": "manual",
             }))
         elif new_state == TableState.NEEDS_CLEANING:
             self._set_state(TableState.NEEDS_CLEANING, now)
-            events.append(self._event("table_needs_cleaning", now, {"source": "manual"}))
+            events.append(self._event("table_needs_cleaning", now, {
+                "occurred_at": now.isoformat(),
+                "source": "manual",
+            }))
         elif new_state == TableState.VACANT:
             self._set_state(TableState.VACANT, now)
             # No table_cleaned emitted here — there is no clean act to record.
@@ -151,7 +172,7 @@ class TableStateMachine:
             if (now - self._present_since).total_seconds() >= self.config.seat_confirm_s:
                 payload = {
                     "people_count": person_count,
-                    "present_since": self._present_since.isoformat(),
+                    "occurred_at": self._present_since.isoformat(),
                     "source": "auto",
                 }
                 self._set_state(TableState.OCCUPIED, now)
@@ -180,13 +201,16 @@ class TableStateMachine:
                     occupied_s = round((self._absent_since - self.state_since).total_seconds(), 1)
                     vacated_payload = {
                         "occupied_s": occupied_s,
-                        "absent_since": self._absent_since.isoformat(),
+                        "occurred_at": self._absent_since.isoformat(),
                         "source": "auto",
                     }
                     self._vacated_at = self._absent_since
                     self._set_state(TableState.NEEDS_CLEANING, now)
                     events.append(self._event("table_vacated", now, vacated_payload))
-                    events.append(self._event("table_needs_cleaning", now, {"source": "auto"}))
+                    events.append(self._event("table_needs_cleaning", now, {
+                        "occurred_at": self._vacated_at.isoformat(),
+                        "source": "auto",
+                    }))
         return events
 
     def _handle_pending(
@@ -231,7 +255,7 @@ class TableStateMachine:
             if (now - self._present_since).total_seconds() >= self.config.seat_confirm_s:
                 payload = {
                     "people_count": person_count,
-                    "present_since": self._present_since.isoformat(),
+                    "occurred_at": self._present_since.isoformat(),
                     "from_state": "needs_cleaning",
                     "source": "auto",
                 }
@@ -250,7 +274,7 @@ class TableStateMachine:
         occupied_s = round((self._absent_since - self.state_since).total_seconds(), 1)
         vacated_payload = {
             "occupied_s": occupied_s,
-            "absent_since": self._absent_since.isoformat(),
+            "occurred_at": self._absent_since.isoformat(),
             "source": "auto",
         }
         events = [self._event("table_vacated", now, vacated_payload)]
@@ -264,7 +288,10 @@ class TableStateMachine:
             self._vacated_at = self._absent_since
             self._cancel_pending()
             self._set_state(TableState.NEEDS_CLEANING, now)
-            events.append(self._event("table_needs_cleaning", now, {"source": "auto"}))
+            events.append(self._event("table_needs_cleaning", now, {
+                "occurred_at": self._vacated_at.isoformat(),
+                "source": "auto",
+            }))
 
         return events
 
@@ -275,6 +302,7 @@ class TableStateMachine:
         return {
             "vacated_to_clean_s": vacated_to_clean_s,
             "vacated_at": vacated_at,
+            "occurred_at": now.isoformat(),   # cleaning confirmed right now
             "source": source,
         }
 

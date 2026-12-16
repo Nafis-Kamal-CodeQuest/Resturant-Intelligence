@@ -47,11 +47,11 @@ def test_seats_after_confirm_time():
     assert sm.state == TableState.OCCUPIED
 
 
-def test_seated_payload_includes_present_since():
+def test_seated_payload_includes_occurred_at():
     sm = make(cleaning_enabled=False)
     feed(sm, 0, 9, 1)
     events = sm.update(at(10), 1)
-    assert events[0].payload["present_since"] == at(0).isoformat()
+    assert events[0].payload["occurred_at"] == at(0).isoformat()
 
 
 def test_brief_presence_does_not_seat():
@@ -85,14 +85,14 @@ def test_vacates_after_leave_time_without_cleaning():
     assert sm.state == TableState.NEEDS_CLEANING
 
 
-def test_vacated_payload_includes_absent_since():
+def test_vacated_payload_includes_occurred_at():
     sm = make(cleaning_enabled=False)
     feed(sm, 0, 40, 1)             # seated at 10, last seen at 40
     events = feed(sm, 41, 101, 0)  # absent from 41, vacated at 101
     assert [e.type for e in events] == ["table_vacated", "table_needs_cleaning"]
     vp = events[0].payload
     assert vp["occupied_s"] == 31.0
-    assert vp["absent_since"] == at(41).isoformat()
+    assert vp["occurred_at"] == at(41).isoformat()
     assert vp["source"] == "auto"
 
 
@@ -170,7 +170,7 @@ def test_events_independent_of_wall_clock_pacing():
     assert slow_events[1].timestamp == fast_events[1].timestamp
     assert slow_events[2].timestamp == fast_events[2].timestamp
 
-    # Payloads must be identical (now includes present_since / absent_since).
+    # Payloads must be identical (now includes occurred_at fields).
     assert fast_events[0].payload == slow_events[0].payload
     assert fast_events[1].payload == slow_events[1].payload
     assert fast_events[2].payload == slow_events[2].payload
@@ -224,7 +224,7 @@ def test_clean_streak_payload():
     events = sm.update(at(74), 0, True)
 
     vacated, cleaned = events[0], events[1]
-    assert vacated.payload["absent_since"] == at(11).isoformat()
+    assert vacated.payload["occurred_at"] == at(11).isoformat()
     assert vacated.payload["source"] == "auto"
     assert cleaned.payload["vacated_at"] == at(11).isoformat()
     assert cleaned.payload["vacated_to_clean_s"] == round((at(74) - at(11)).total_seconds(), 1)
@@ -491,7 +491,7 @@ def test_double_vacate_cleaned_payload_uses_second_vacated_at():
 
     # First cycle: seat at t=3, vacate at t=9 (absent since t=4, 5 s elapsed).
     feed(sm, 0, 3, 1)      # seated at t=3
-    feed(sm, 4, 9, 0)      # absent; needs_cleaning fires at t=9 (absent_since=t=4, 5 s)
+    feed(sm, 4, 9, 0)      # absent; needs_cleaning fires at t=9 (occurred_at=t=4, 5 s)
     assert sm.state == TableState.NEEDS_CLEANING
 
     # Re-seat from NEEDS_CLEANING (row 10): present t=10..13 -> seated at t=13.
@@ -519,3 +519,100 @@ def test_stateconfig_cleaning_defaults():
     assert cfg.clean_confirm_n == 3
     assert cfg.classify_timeout_s == 15.0
     assert cfg.cleaning_enabled is True   # Phase 2 default on the class
+
+
+# ---------------------------------------------------------------------------
+# occurred_at schema — 6 new tests (Task 3 approval)
+# ---------------------------------------------------------------------------
+
+def test_table_seated_auto_occurred_at_equals_first_presence():
+    """occurred_at on table_seated must be when the first presence frame arrived,
+    not the confirmation time."""
+    sm = make(cleaning_enabled=False)
+    # First presence at t=0; seat confirmed at t=10.
+    feed(sm, 0, 9, 1)
+    events = sm.update(at(10), 1)
+    assert events[0].type == "table_seated"
+    assert events[0].payload["occurred_at"] == at(0).isoformat()
+    # Confirmation time (timestamp) is t=10, occurred_at is t=0 — they differ.
+    assert events[0].timestamp == at(10)
+    assert events[0].payload["occurred_at"] != at(10).isoformat()
+
+
+def test_table_vacated_occurred_at_equals_first_absence():
+    """occurred_at on table_vacated must be when the last person left,
+    not the confirmation time."""
+    sm = make(cleaning_enabled=False)
+    feed(sm, 0, 10, 1)        # seated at t=10
+    feed(sm, 11, 70, 0)       # absent from t=11; vacated confirmed at t=71
+    events = sm.update(at(71), 0)
+    vacated = next(e for e in events if e.type == "table_vacated")
+    assert vacated.payload["occurred_at"] == at(11).isoformat()
+    assert vacated.timestamp == at(71)
+    assert vacated.payload["occurred_at"] != at(71).isoformat()
+
+
+def test_table_needs_cleaning_has_occurred_at():
+    """table_needs_cleaning must carry occurred_at (the vacate time)."""
+    sm = make(cleaning_enabled=False)
+    feed(sm, 0, 10, 1)        # seated at t=10; absent from t=11
+    # leave_confirm_s=60: vacate fires when absent for 60s, i.e. at t=71.
+    # feed goes up to t=70 (59 s elapsed — no event yet).
+    feed(sm, 11, 70, 0)
+    events = sm.update(at(71), 0)  # 60 s elapsed → fires here
+    nc = next((e for e in events if e.type == "table_needs_cleaning"), None)
+    assert nc is not None
+    assert "occurred_at" in nc.payload
+    # occurred_at should equal the absent_since value (t=11)
+    assert nc.payload["occurred_at"] == at(11).isoformat()
+
+
+def test_table_cleaned_has_occurred_at_equal_to_confirmation():
+    """occurred_at on table_cleaned is the confirmation time (cleaning is instantaneous)."""
+    sm = make(cleaning_enabled=False)
+    feed(sm, 0, 10, 1)
+    feed(sm, 11, 71, 0)
+    events = sm.confirm_cleaned(at(90))
+    cleaned = events[0]
+    assert "occurred_at" in cleaned.payload
+    # For cleaned, occurred_at == the moment confirm_cleaned was called
+    assert cleaned.payload["occurred_at"] == at(90).isoformat()
+    # vacated_at is distinct — it records when the table was vacated
+    assert cleaned.payload["vacated_at"] == at(11).isoformat()
+    assert cleaned.payload["occurred_at"] != cleaned.payload["vacated_at"]
+
+
+def test_manual_set_state_occurred_at_equals_now():
+    """Manual set_state: occurred_at == now == timestamp (no earlier real start time)."""
+    sm = make(cleaning_enabled=False)
+    # set_state to OCCUPIED
+    events = sm.set_state(TableState.OCCUPIED, at(5))
+    seated = events[0]
+    assert seated.payload["occurred_at"] == at(5).isoformat()
+    assert seated.timestamp == at(5)
+    assert seated.payload["source"] == "manual"
+
+    # set_state to NEEDS_CLEANING
+    events2 = sm.set_state(TableState.NEEDS_CLEANING, at(10))
+    nc = events2[0]
+    assert nc.payload["occurred_at"] == at(10).isoformat()
+    assert nc.timestamp == at(10)
+    assert nc.payload["source"] == "manual"
+
+
+def test_manual_paths_source_is_manual():
+    """confirm_cleaned and set_state must both emit source='manual'."""
+    sm = make(cleaning_enabled=False)
+    # Drive to NEEDS_CLEANING via auto path, then confirm_cleaned manually.
+    feed(sm, 0, 10, 1)
+    feed(sm, 11, 71, 0)
+    cleaned_events = sm.confirm_cleaned(at(90))
+    assert cleaned_events[0].payload["source"] == "manual"
+
+    # set_state OCCUPIED
+    seated_events = sm.set_state(TableState.OCCUPIED, at(100))
+    assert seated_events[0].payload["source"] == "manual"
+
+    # set_state NEEDS_CLEANING
+    nc_events = sm.set_state(TableState.NEEDS_CLEANING, at(110))
+    assert nc_events[0].payload["source"] == "manual"

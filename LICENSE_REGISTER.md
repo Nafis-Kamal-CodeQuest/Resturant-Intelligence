@@ -4,7 +4,7 @@ Last updated: Dec 2026. All versions confirmed from `pip show` or
 `importlib.metadata` on the active `.venv` on 2026-12-13.
 
 **How to verify:** run `python scripts/check_licenses.py` and
-`python scripts/check_weights2.py` from the project root (`.venv` active,
+`python scripts/check_weights_meta.py` from the project root (`.venv` active,
 `$env:PYTHONPATH = "src"`).
 
 ---

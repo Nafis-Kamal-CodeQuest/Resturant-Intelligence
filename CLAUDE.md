@@ -2,7 +2,7 @@
 
 Working reference for anyone (human or AI assistant) picking up this project. Read this first, then the SRS (`Software Requirements Specification: Restaurant Intelligence System (B2B)`, v0.1 draft, Nov 19 2026) before designing anything.
 
-Last updated: Dec 13, 2026. occurred_at schema implemented. 222 tests passing.
+Last updated: Dec 13, 2026. Phase 2 code complete, blocked on footage. 222 tests passing.
 
 ---
 
@@ -78,6 +78,14 @@ foreach ($t in @("T1","T2","T3","T4","T5","T6")) { Copy-Item data\sample.mp4 "da
 Copy-Item data\zones.json data\zones_dir\sample.json
 python -m ris_edge.extract_crops data\raw --zones-dir data\zones_dir --out data\cleaning --every-s 2 --label clean
 python -m ris_edge.extract_crops data\raw --zones-dir data\zones_dir --out data\cleaning --every-s 2 --label clean --contact-sheet data\out\contact.jpg
+
+# Preflight — check a clip before filming a full session:
+python -m ris_edge.preflight_check data/sample.mp4 data/zones.json
+python -m ris_edge.preflight_check data/sample.mp4 data/zones.json --save-crops data/out/preflight
+
+# Footage manifest — validate naming and balance before extracting crops:
+python -m ris_edge.footage_manifest data\raw --zones-dir data\zones_dir
+python -m ris_edge.footage_manifest data\raw --zones-dir data\zones_dir --min-sessions 3
 ```
 
 `draw_zones` keys: left-click adds a point, **Enter** (or `n`) closes a table, `u` undoes a point, `s` saves (and closes an unfinished polygon), `q`/Esc quits.
@@ -142,6 +150,8 @@ ris/
     extract_crops.py        # CLI: extract labelled table crops from training videos -> data/cleaning/
     train_cleaning.py       # CLI: session-split -> MobileNetV3-Small features -> LogisticRegression -> metrics.json + model
     cleaning_classifier.py  # CleaningClassifier (joblib model + injectable backbone); StubCleaningClassifier for tests/pipeline
+    preflight_check.py      # CLI: check a clip for resolution, crop size, sharpness, brightness before filming
+    footage_manifest.py     # CLI: validate footage folder naming, session balance, zones coverage
   tests/
     test_state_machine.py
     test_zones.py
@@ -151,12 +161,20 @@ ris/
     test_pipeline.py
     test_extract_crops.py
     test_train_cleaning.py
+    test_preflight_check.py
+    test_footage_manifest.py
+    test_run_video_cleaning.py
   data/
     sample.mp4              # local test video (not committed; see section 8)
     zones.json              # 6 table polygons (T1-T6) drawn on sample.mp4
     out/                    # frame0.jpg, events.jsonl
-  scripts/                 # manual test tooling (not part of the ris_edge package)
+  scripts/                  # manual test tooling (not part of the ris_edge package)
     rtsp_reconnect_tests.py  # orchestrated live-stream reconnect tests (~10 min, needs MediaMTX+FFmpeg)
+    check_licenses.py        # print licence metadata for all installed packages (re-run after dep changes)
+    check_weights_meta.py    # print MobileNetV3-Small weights URL and meta (licence verification helper)
+    make_contact.py          # one-off: build contact.jpg from an existing crops directory
+    video_info.py            # one-off: print fps/duration/resolution of a video file
+  LICENSE_REGISTER.md        # full licence register with verification sources and shipping checklist
 ```
 
 Design rule: **state machine, pipeline and event logic are plain, tested modules, separate from video and model code.**
@@ -303,15 +321,35 @@ It is a smoke test on **one short clip**, not a validation. It shows the pipelin
 
 ## 7. Current status and next step
 
-**Phase 1 is complete. All must-have requirements are implemented.**
+**Phase 1 is complete. Phase 2 code is complete. Blocked on training footage.**
 
-Remaining (not blockers for Phase 1 acceptance):
-1. ~~Confirm `pytest` shows 37 passed~~ — 45 tests passing (Dec 6 2026).
-2. ~~The RTSP reconnect logic has only been tested with a fake camera~~ — unit-tested with a real-time fake camera via the threaded reader tests (Dec 6 2026). Full end-to-end stream run against a real RTSP stream remains to be done in Phase 3; see known issue in section 10.
-3. Record the source and license of `data/sample.mp4` (TODO in section 9).
-4. Get a second test clip (different angle or lighting, with people actually leaving) to replace the reversed-replay stand-in.
+### Phase 2 status
 
-**Next phase:** Phase 2 — cleaning classifier and `table_needs_cleaning` / `table_cleaned` events.
+All Phase 2 logic is built and tested (222 tests):
+- State machine: cleaning pending sub-state, `table_needs_cleaning` / `table_cleaned` events, `occurred_at` schema.
+- Classifier training pipeline: `train_cleaning.py` (session split, MobileNetV3-Small features, LogisticRegression head, metrics.json).
+- Inference: `CleaningClassifier`, `StubCleaningClassifier`, wired into `run_video --cleaning`.
+- Crop extractor: `extract_crops.py` with polygon masking, person filter, near-dup filter.
+- Supporting tools: `preflight_check.py` (is the footage good enough?), `footage_manifest.py` (are the files correctly named and balanced?).
+
+**Blocker:** no labelled training footage exists yet. Filming is in progress (food court, own footage).
+
+**Phase 2 acceptance criterion:** NFR-5 — 85% cleaning accuracy on the held-out test session.
+
+### Phase 2 footage decisions (do not relitigate)
+
+- **No public datasets.** All reviewed Roboflow cleaning datasets were rejected or are unverified (see section 11). Own footage only.
+- **No AI-generated training images.** Synthetic crops do not represent the actual camera angle, lighting, table surface, or polygon shape at the pilot site.
+- **Filming location:** the food court (own premises, no additional permission needed).
+- **Camera spec target:** ~1080p. Run `preflight_check.py` before every session; a crop width below 250 px means move the camera closer or reduce the number of tables per shot.
+- **Naming convention:** `<session>_<table>_<clean|notclean>_<n>.mp4`. Each session is one continuous filming visit. Use `footage_manifest.py` to validate before extracting crops.
+- **Holdout rule:** one full session is reserved for testing only — it must never appear in the training set. Choose the holdout session before training, name it clearly (e.g. `s_holdout`), and pass it to `--holdout-sessions`.
+- **Minimum sessions before training:** 3 (one of which is the holdout). `footage_manifest.py` warns if fewer exist.
+
+### Remaining Phase 1 loose ends (non-blockers)
+
+1. Record the source and license of `data/sample.mp4` (TODO in section 9).
+2. Get a real leaving-event clip (people actually walking away) to replace the reversed-replay stand-in.
 
 ---
 
@@ -356,7 +394,7 @@ Phase 1 acceptance (SRS section 10): correct vacant/occupied states on test vide
 - `people_count` is a snapshot at seating time (see section 5); a smoothed, updated count belongs to FR-4.3 (Phase 2, should-have).
 - Timer defaults (10 s / 60 s) are untuned; tune on pilot footage.
 - Model weights download on first use (needs internet once).
-- Event timestamps are the moment a change was **confirmed**, not when it happened: `table_seated` comes one seat timer (10 s default) after people arrived, `table_vacated` one leave timer (60 s default) after they left. `occupied_s` runs from seat confirmation to the last person seen, so it undercounts total dining time by about the seat timer (e.g. 2.0 s for T6 in the reversed replay). Consider backdating to first presence if analytics need it.
+- Event timestamps record **confirmation time**, not when the underlying condition began. `payload["occurred_at"]` holds the real start time and `payload["vacated_at"]` on `table_cleaned` records the vacate moment. See the Timestamp conventions block in section 5 (state machine) for the full definition of each field.
 - **Live RTSP path (reader thread) is validated by unit tests only; no clean end-to-end stream run was completed in Phase 1.** Re-test against the pilot camera in Phase 3. The claim that `CAP_PROP_OPEN_TIMEOUT_MSEC` is ineffective on Windows is unverified — it was observed to have no effect in one test session on this machine, but the root cause was not isolated. Verify on the pilot hardware before concluding either way.
 - A stalled RTSP stream (no error, no frames) is now handled by `CAP_PROP_READ_TIMEOUT_MSEC` (default 15 s): when the publisher is suspended (TCP buffer drained), `grab()` blocks for `read_timeout_ms` then returns False, the reconnect loop fires, and the stream recovers after the publisher resumes. Verified experimentally (Nov 29 2026). Two timing caveats: (1) stall detection can take up to `read_timeout_ms` (default 15 s) before firing — tune lower if faster detection is needed; (2) outage start time is recorded when the failure is **detected** (first failed `grab()`), not when the stream actually stopped sending frames — the gap is at most `read_timeout_ms`. 10 s open / 15 s read are the defaults; tune per site if needed.
 

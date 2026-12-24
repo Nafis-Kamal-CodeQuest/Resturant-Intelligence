@@ -84,6 +84,8 @@ python -m ris_edge.preflight_check data/sample.mp4 data/zones.json
 python -m ris_edge.preflight_check data/sample.mp4 data/zones.json --save-crops data/out/preflight
 
 # Footage manifest — validate naming and balance before extracting crops:
+# Note: exits 1 on any warning or rejection, so do not add it to CI.
+# Run it manually before each extract_crops run.
 python -m ris_edge.footage_manifest data\raw --zones-dir data\zones_dir
 python -m ris_edge.footage_manifest data\raw --zones-dir data\zones_dir --min-sessions 3
 ```
@@ -394,7 +396,13 @@ Phase 1 acceptance (SRS section 10): correct vacant/occupied states on test vide
 - `people_count` is a snapshot at seating time (see section 5); a smoothed, updated count belongs to FR-4.3 (Phase 2, should-have).
 - Timer defaults (10 s / 60 s) are untuned; tune on pilot footage.
 - Model weights download on first use (needs internet once).
-- Event timestamps record **confirmation time**, not when the underlying condition began. `payload["occurred_at"]` holds the real start time and `payload["vacated_at"]` on `table_cleaned` records the vacate moment. See the Timestamp conventions block in section 5 (state machine) for the full definition of each field.
+- **Event timestamp fields** — `Event.timestamp` is the **confirmation time** (when the debounce timer completed). Each event also carries `payload["occurred_at"]`, which is the **real start time** of the underlying condition:
+  - `table_seated`: `occurred_at` = when the first presence frame arrived (diner actually sat down).
+  - `table_vacated`: `occurred_at` = when the last person was last seen (table actually emptied).
+  - `table_needs_cleaning`: `occurred_at` = the vacate time, same value as the preceding `table_vacated.occurred_at`.
+  - `table_cleaned`: `occurred_at` = the cleaning confirmation time (equals `timestamp`; cleaning is instantaneous). `vacated_at` on this event is a separate field recording when the table was vacated.
+  - Manual overrides (`set_state`, `confirm_cleaned`): `occurred_at = now = timestamp`; there is no prior real-world start to record. `source = "manual"` distinguishes these.
+  - **Use `occurred_at` for analytics** (e.g. true dining duration, true cleaning response time). **Use `timestamp` for notifications and event ordering** (it is always present, monotone, and matches the SRS event clock). Full field definitions are in the Timestamp conventions block in section 5.
 - **Live RTSP path (reader thread) is validated by unit tests only; no clean end-to-end stream run was completed in Phase 1.** Re-test against the pilot camera in Phase 3. The claim that `CAP_PROP_OPEN_TIMEOUT_MSEC` is ineffective on Windows is unverified — it was observed to have no effect in one test session on this machine, but the root cause was not isolated. Verify on the pilot hardware before concluding either way.
 - A stalled RTSP stream (no error, no frames) is now handled by `CAP_PROP_READ_TIMEOUT_MSEC` (default 15 s): when the publisher is suspended (TCP buffer drained), `grab()` blocks for `read_timeout_ms` then returns False, the reconnect loop fires, and the stream recovers after the publisher resumes. Verified experimentally (Nov 29 2026). Two timing caveats: (1) stall detection can take up to `read_timeout_ms` (default 15 s) before firing — tune lower if faster detection is needed; (2) outage start time is recorded when the failure is **detected** (first failed `grab()`), not when the stream actually stopped sending frames — the gap is at most `read_timeout_ms`. 10 s open / 15 s read are the defaults; tune per site if needed.
 
